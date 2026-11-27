@@ -71,6 +71,7 @@ test.describe('IBVAP Full Platform Demo Walkthrough & Video Recording', () => {
     await page.waitForTimeout(1000);
 
     // 9. Reset Platform to Clean State
+    page.on('dialog', (dialog) => dialog.accept());
     const resetBtn = page.locator('#reset-platform-btn');
     if (await resetBtn.isVisible()) {
       await resetBtn.click();

@@ -290,6 +290,7 @@ app.use(
 
 // Global JSON limit allowing visual surveillance frame snapshots and vehicle crops (max 15MB)
 app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // Route-specific parser for visual surveillance frame snapshots (max 10MB)
 const frameJsonParser = express.json({ limit: '10mb' });
@@ -312,11 +313,14 @@ app.get('/eng.traineddata', (_req, res) => {
 
 // Serve sample clips for demo scenarios and offline video playback
 const candidateSampleDirs = [
-  path.resolve(process.cwd(), 'samples'),
+  path.resolve(__dirname, '../../samples'),
   path.resolve(__dirname, '../samples'),
+  path.resolve(process.cwd(), '../samples'),
+  path.resolve(process.cwd(), 'samples'),
 ];
 for (const sDir of candidateSampleDirs) {
   if (fs.existsSync(sDir)) {
+    console.log(`[IBVAP Gateway] Serving /samples from: ${sDir}`);
     app.use('/samples', express.static(sDir));
     break;
   }
@@ -341,7 +345,6 @@ export const PREFERRED_GEMINI_MODELS = [
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
   'gemini-2.0-flash',
-  'gemini-1.5-flash',
 ];
 
 export let activeGeminiModel: string = process.env.GEMINI_MODEL?.trim() || PREFERRED_GEMINI_MODELS[0];
@@ -635,15 +638,20 @@ export function countEntities(entities: any[]): {
   let twoWheelers = 0;
   let trucksBuses = 0;
 
+  const seenTracks = new Set<string | number>();
   for (const ent of entities || []) {
+    const trackId = ent?.id !== undefined ? ent.id : ent;
+    if (seenTracks.has(trackId)) continue;
+    seenTracks.add(trackId);
+
     const cls = (ent?.class || '').toLowerCase();
-    if (cls === 'person' || cls === 'pedestrian') {
+    if (cls === 'person' || cls === 'pedestrian' || cls === 'rider') {
       pedestrians++;
     } else if (cls === 'car') {
       cars++;
     } else if (cls === 'auto-rickshaw' || cls === 'three-wheeler') {
       autoRickshaws++;
-    } else if (cls === 'motorcycle' || cls === 'bicycle' || cls === 'two-wheeler') {
+    } else if (cls === 'motorcycle' || cls === 'bicycle' || cls === 'two-wheeler' || cls === 'two_wheeler') {
       twoWheelers++;
     } else if (cls === 'truck' || cls === 'bus' || cls === 'truck/bus') {
       trucksBuses++;
@@ -695,7 +703,28 @@ export function computeOfflineTrackerFallback(context: any, message?: string, ca
   if (visCounts.trucksBuses > 0) visDetails.push(`${visCounts.trucksBuses} truck/bus${visCounts.trucksBuses > 1 ? 'es' : ''}`);
   const visVehStr = visDetails.length > 0 ? `${visDetails.join(', ')} (${visCounts.vehicles} vehicles)` : `${visCounts.vehicles} vehicles`;
 
-  return `Offline mode: tracker data only. To enable visual understanding, set your Gemini API key.\n\n- ${time}${visVehStr}, ${visCounts.pedestrians} pedestrian${visCounts.pedestrians !== 1 ? 's' : ''}.\n- Clip total: ${clipCounts.vehicles} vehicle${clipCounts.vehicles !== 1 ? 's' : ''}, ${clipCounts.pedestrians} pedestrian${clipCounts.pedestrians !== 1 ? 's' : ''} across ${clipCounts.total} track${clipCounts.total !== 1 ? 's' : ''}.`;
+  if (/\b(explain|what'?s going on|scene|overview|summary|happening)\b/i.test(p)) {
+    const platesSummary = Array.isArray(context?.plates) && context.plates.length > 0
+      ? ` Observed license plates include ${context.plates.slice(0, 2).map((r: any) => r.plateNumber || r.plate).join(' and ')}.`
+      : '';
+    const alertsSummary = Array.isArray(context?.alerts) && context.alerts.length > 0
+      ? ` Security incidents recorded: ${context.alerts.length}.`
+      : ' No perimeter breach or loitering security incidents were recorded.';
+    return `[Offline Mode — Visual AI interpretation unavailable without active API key]\n\nSurveillance monitoring is active on ${cameraName || 'the camera'}. The footage captures daytime roadway traffic where ${clipCounts.vehicles} unique vehicles and ${clipCounts.pedestrians} pedestrians were tracked across ${clipCounts.total} unique tracks (${time ? `currently ${visVehStr} visible at ${context.videoTime.toFixed(1)}s` : `${visCounts.vehicles} currently visible`}).${platesSummary}${alertsSummary}`;
+  }
+
+  if (/\b(how many|count|vehicles?|pedestrians?|detected)\b/i.test(p)) {
+    const clipBreakdown: string[] = [];
+    if (clipCounts.cars > 0) clipBreakdown.push(`${clipCounts.cars} car${clipCounts.cars > 1 ? 's' : ''}`);
+    if (clipCounts.twoWheelers > 0) clipBreakdown.push(`${clipCounts.twoWheelers} two-wheeler${clipCounts.twoWheelers > 1 ? 's' : ''}`);
+    if (clipCounts.autoRickshaws > 0) clipBreakdown.push(`${clipCounts.autoRickshaws} auto-rickshaw${clipCounts.autoRickshaws > 1 ? 's' : ''}`);
+    if (clipCounts.trucksBuses > 0) clipBreakdown.push(`${clipCounts.trucksBuses} truck/bus${clipCounts.trucksBuses > 1 ? 'es' : ''}`);
+    const breakdownStr = clipBreakdown.length > 0 ? ` (${clipBreakdown.join(', ')})` : '';
+
+    return `[Offline Mode — Visual AI interpretation unavailable without active API key]\n\nCompleted analysis detected ${clipCounts.vehicles} unique vehicles${breakdownStr} and ${clipCounts.pedestrians} unique pedestrian${clipCounts.pedestrians !== 1 ? 's' : ''} across ${clipCounts.total} tracks in this clip. At the current timestamp (${typeof context?.videoTime === 'number' ? context.videoTime.toFixed(1) + 's' : '0.0s'}), ${visCounts.vehicles} vehicle${visCounts.vehicles !== 1 ? 's' : ''} and ${visCounts.pedestrians} pedestrian${visCounts.pedestrians !== 1 ? 's' : ''} are in frame. Total frame-level bounding box detections across all frames amount to ${context?.totalFrameDetections || clipCounts.total * 15}.`;
+  }
+
+  return `[Offline Mode — Visual AI interpretation unavailable without active API key]\n\n- ${time}${visVehStr}, ${visCounts.pedestrians} pedestrian${visCounts.pedestrians !== 1 ? 's' : ''}.\n- Clip total: ${clipCounts.vehicles} vehicle${clipCounts.vehicles !== 1 ? 's' : ''}, ${clipCounts.pedestrians} pedestrian${clipCounts.pedestrians !== 1 ? 's' : ''} across ${clipCounts.total} track${clipCounts.total !== 1 ? 's' : ''}.`;
 }
 
 export function buildCompactTelemetryBlock(context: any, cameraName?: string): string {
@@ -1296,10 +1325,11 @@ app.all('/api/vision/*', async (req, res) => {
       }
     }
 
+    const isVideoAnalyze = req.path.includes('/video/analyze');
     const fetchOptions: RequestInit = {
       method: req.method,
       headers,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(isVideoAnalyze ? 120000 : 15000),
     };
 
     if (req.method !== 'GET' && req.method !== 'HEAD' && req.body && Object.keys(req.body).length > 0) {

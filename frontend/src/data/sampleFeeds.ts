@@ -11,8 +11,38 @@ export interface SampleFeedPreset {
   };
 }
 
-// Reliable, CORS-friendly public surveillance test feeds (MP4/WebM)
+// Reliable, CORS-friendly surveillance test feeds (MP4/WebM)
 export const SAMPLE_FEED_PRESETS: SampleFeedPreset[] = [
+  {
+    id: 'sample-street-checkpoint',
+    name: 'Sector 4 Vehicle Checkpoint (Street Footage)',
+    description: 'Ground-level street surveillance clip with multi-class vehicles, ANPR plate recognition, and pedestrian flow.',
+    url: '/samples/whatsapp_video_2026_09_09_842pm.mp4',
+    type: 'traffic',
+    suggestedZones: {
+      name: 'Northbound Stop Line',
+      type: 'line',
+      points: [
+        { x: 0.15, y: 0.65 },
+        { x: 0.85, y: 0.65 },
+      ],
+    },
+  },
+  {
+    id: 'sample-night-overhead',
+    name: 'Sector 7 Night Overhead Feed (Night Footage)',
+    description: 'Low-light overhead surveillance scenario for multi-camera synchronization and night perimeter tracking.',
+    url: '/samples/whatsapp_video_2026_09_09_533pm.mp4',
+    type: 'perimeter_night',
+    suggestedZones: {
+      name: 'Perimeter Fence Line',
+      type: 'line',
+      points: [
+        { x: 0.05, y: 0.55 },
+        { x: 0.95, y: 0.55 },
+      ],
+    },
+  },
   {
     id: 'sample-traffic-1',
     name: 'North Intersection (Vehicle & Traffic)',

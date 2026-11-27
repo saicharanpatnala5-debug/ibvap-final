@@ -16,6 +16,7 @@ import {
   analyzeFrameLuminance,
 } from './detectionEngine';
 import { extractAndReadLicensePlate } from './anprEngine';
+import { entityStore } from './entityStore';
 
 export interface CachedFrame {
   timestamp: number; // in seconds
@@ -36,6 +37,7 @@ export interface VideoAnalysisResult {
   totalFrames: number;
   frames: CachedFrame[];
   isComplete: boolean;
+  discoveredPlates?: any[];
 }
 
 class VideoAnalysisService {
@@ -78,19 +80,138 @@ class VideoAnalysisService {
   public async analyzeVideo(
     videoId: string,
     videoSource: string | HTMLVideoElement,
-    onProgress?: (progressPct: number) => void
+    onProgress?: (progressPct: number) => void,
+    onPlateDiscovered?: (plateInfo: any) => void,
+    fileName?: string
   ): Promise<VideoAnalysisResult> {
     if (this.isAnalyzed(videoId)) {
-      return this.cache.get(videoId)!;
+      const cached = this.cache.get(videoId)!;
+      if (onPlateDiscovered && cached.discoveredPlates) {
+        for (const dp of cached.discoveredPlates) {
+          onPlateDiscovered(dp);
+        }
+      }
+      return cached;
     }
 
     this.analyzingState.set(videoId, true);
     this.progressState.set(videoId, 0);
 
+    // 1. Attempt authoritative Server-Side Video Analysis (YOLO26s + ByteTrack + Awiros ANPR)
+    try {
+      const videoSrcUrl = typeof videoSource === 'string' ? videoSource : (videoSource.currentSrc || videoSource.src);
+      const resolvedPath =
+        fileName ||
+        (typeof videoSource === 'string' && !videoSource.startsWith('blob:')
+          ? videoSource
+          : ((videoSource as any)?.dataset?.filename || (videoSource as any)?.title));
+      const candidatePath =
+        resolvedPath ||
+        (videoSrcUrl && !videoSrcUrl.startsWith('blob:') ? videoSrcUrl : undefined);
+
+      if (candidatePath) {
+        const res = await fetch('/api/vision/video/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            video_path: candidatePath,
+            step_sec: 0.20,
+          }),
+          signal: AbortSignal.timeout(120000),
+        });
+
+        if (res.ok) {
+          const srvData = await res.json();
+          if (srvData.status === 'ok' && srvData.frames && srvData.frames.length > 0) {
+            let discoveredPlates: any[] = srvData.discoveredPlates || [];
+            if (discoveredPlates.length === 0) {
+              const seen = new Map<string, any>();
+              for (const f of srvData.frames) {
+                for (const obj of f.objects || []) {
+                  if (obj.anpr && obj.anpr.isReadable && obj.anpr.plateText) {
+                    const cleanText = obj.anpr.plateText.replace(/[^A-Z0-9]/g, '').toUpperCase();
+                    if (cleanText.length >= 6 && obj.anpr.confidence >= 50) {
+                      const isHighConf = obj.anpr.confidence >= 75 && obj.anpr.isValidFormat;
+                      const key = obj.id ? String(obj.id) : cleanText;
+                      if (!seen.has(key) || obj.anpr.confidence > seen.get(key).confidence) {
+                        seen.set(key, {
+                          id: `rec-${cleanText}-${obj.id || Math.round(f.timestamp * 1000)}`,
+                          trackId: obj.id,
+                          plate: cleanText,
+                          plateNumber: cleanText,
+                          confidence: obj.anpr.confidence,
+                          status: isHighConf ? 'Valid format' : 'Low confidence - needs review',
+                          isValidFormat: isHighConf,
+                          formatType: obj.anpr.formatType || (isHighConf ? 'standard' : 'invalid'),
+                          validationStatus: isHighConf ? 'Valid format' : 'Low confidence - needs review',
+                          cropUrl: obj.anpr.plateCropDataUrl || obj.anpr.cropDataUrl,
+                          vehicleThumbnailUrl: obj.anpr.vehicleCropDataUrl || obj.anpr.cropDataUrl,
+                          stateCode: obj.anpr.stateCode,
+                          stateName: obj.anpr.stateName,
+                          rtoCode: obj.anpr.rtoCode,
+                          rtoOffice: obj.anpr.rtoOffice,
+                          objectClass: obj.class || 'car',
+                          videoTime: f.timestamp,
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+              discoveredPlates = Array.from(seen.values());
+            }
+
+            const serverResult: VideoAnalysisResult = {
+              videoId,
+              duration: srvData.duration || 5.0,
+              fps: srvData.fps || 10,
+              totalFrames: srvData.frames.length,
+              frames: srvData.frames.map((f: any) => ({
+                timestamp: f.timestamp,
+                objects: f.objects || [],
+                luminance: f.luminance || 100,
+                isNight: Boolean(f.isNight),
+                plateResult: f.plateResult,
+              })),
+              isComplete: true,
+              discoveredPlates,
+            };
+            this.cache.set(videoId, serverResult);
+            const uniqueMap = new Map<number | string, TrackedObject>();
+            for (const f of serverResult.frames) {
+              for (const obj of f.objects || []) {
+                if (!uniqueMap.has(obj.id)) {
+                  uniqueMap.set(obj.id, obj);
+                }
+              }
+            }
+            entityStore.setCameraState(
+              videoId,
+              fileName || videoId,
+              0,
+              [],
+              Array.from(uniqueMap.values())
+            );
+            this.analyzingState.set(videoId, false);
+            this.progressState.set(videoId, 100);
+            if (onProgress) onProgress(100);
+            if (onPlateDiscovered) {
+              for (const dp of discoveredPlates) {
+                onPlateDiscovered(dp);
+              }
+            }
+            return serverResult;
+          }
+        }
+      }
+    } catch (srvErr) {
+      console.warn('[VideoAnalysisService] Server-side analysis skipped/unavailable, falling back to local analysis:', srvErr);
+    }
+
+    // 2. Local Fallback: sample keyframes in offscreen video element
     const tracker = new ObjectTracker();
     const frames: CachedFrame[] = [];
 
-    // Setup offscreen video element for analysis if passed a URL
     let video: HTMLVideoElement;
     let cleanupElement = false;
 
@@ -125,49 +246,6 @@ class VideoAnalysisService {
       const vW = video.videoWidth || 1280;
       const vH = video.videoHeight || 720;
 
-      // 1. Attempt authoritative Server-Side Video Analysis (YOLO26s + ByteTrack + Awiros ANPR)
-      try {
-        const videoSrcUrl = typeof videoSource === 'string' ? videoSource : (video.currentSrc || video.src);
-        if (videoSrcUrl && !videoSrcUrl.startsWith('blob:')) {
-          const res = await fetch('/api/vision/video/analyze', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-              video_path: videoSrcUrl,
-              step_sec: '0.20',
-            }),
-            signal: AbortSignal.timeout(60000),
-          });
-
-          if (res.ok) {
-            const srvData = await res.json();
-            if (srvData.status === 'ok' && srvData.frames && srvData.frames.length > 0) {
-              const serverResult: VideoAnalysisResult = {
-                videoId,
-                duration: srvData.duration || duration,
-                fps: srvData.fps || 10,
-                totalFrames: srvData.frames.length,
-                frames: srvData.frames.map((f: any) => ({
-                  timestamp: f.timestamp,
-                  objects: f.objects || [],
-                  luminance: f.luminance || 100,
-                  isNight: Boolean(f.isNight),
-                  plateResult: f.plateResult,
-                })),
-                isComplete: true,
-              };
-              this.cache.set(videoId, serverResult);
-              this.analyzingState.set(videoId, false);
-              this.progressState.set(videoId, 100);
-              if (onProgress) onProgress(100);
-              return serverResult;
-            }
-          }
-        }
-      } catch (srvErr) {
-        console.warn('[VideoAnalysisService] Server-side analysis skipped/unavailable, falling back to local analysis:', srvErr);
-      }
-
       // 2. Local Fallback: sample every 0.2s (5 FPS keyframes with 60 FPS interpolation)
       const stepSec = 0.20;
       const totalSteps = Math.ceil(duration / stepSec);
@@ -179,6 +257,7 @@ class VideoAnalysisService {
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
       const model = await getDetectionModel();
+      const localDiscoveredMap = new Map<string, any>();
 
       for (let i = 0; i <= totalSteps; i++) {
         const targetTime = Math.min(duration, i * stepSec);
@@ -217,6 +296,37 @@ class VideoAnalysisService {
             const anpr = await extractAndReadLicensePlate(video, trk.bbox, trk.id, trk.class);
             if (anpr.isReadable && anpr.plateText && anpr.plateText !== 'Unreadable') {
               trk.anpr = anpr;
+              const cleanText = anpr.plateText.replace(/[^A-Z0-9]/g, '').toUpperCase();
+              if (cleanText.length >= 6 && anpr.confidence >= 50) {
+                const isHighConf = anpr.confidence >= 75 && anpr.isValidFormat;
+                const key = trk.id ? String(trk.id) : cleanText;
+                if (!localDiscoveredMap.has(key) || anpr.confidence > localDiscoveredMap.get(key).confidence) {
+                  const discoveredRecord = {
+                    id: `rec-${cleanText}-${trk.id || Math.round(targetTime * 1000)}`,
+                    trackId: trk.id,
+                    plate: cleanText,
+                    plateNumber: cleanText,
+                    confidence: anpr.confidence,
+                    status: isHighConf ? 'Valid format' : 'Low confidence - needs review',
+                    isValidFormat: isHighConf,
+                    formatType: anpr.formatType || (isHighConf ? 'standard' : 'invalid'),
+                    validationStatus: isHighConf ? 'Valid format' : 'Low confidence - needs review',
+                    cropUrl: anpr.plateCropDataUrl || anpr.cropDataUrl,
+                    vehicleThumbnailUrl: anpr.vehicleCropDataUrl || anpr.cropDataUrl,
+                    stateCode: anpr.stateCode,
+                    stateName: anpr.stateName,
+                    rtoCode: anpr.rtoCode,
+                    rtoOffice: anpr.rtoOffice,
+                    objectClass: trk.class || 'car',
+                    videoTime: targetTime,
+                  };
+                  localDiscoveredMap.set(key, discoveredRecord);
+                  if (onPlateDiscovered) {
+                    onPlateDiscovered(discoveredRecord);
+                  }
+                }
+              }
+
               if (!plateRes || anpr.confidence > plateRes.confidence) {
                 plateRes = {
                   plate: anpr.plateText,
@@ -249,6 +359,7 @@ class VideoAnalysisService {
         fps: 10,
         totalFrames: frames.length,
         frames,
+        discoveredPlates: Array.from(localDiscoveredMap.values()),
         isComplete: true,
       };
 

@@ -12,13 +12,10 @@
  * 7. Opens operator workstation in default browser
  */
 
-import { spawn, execSync } from 'child_process';
-import http from 'http';
-import path from 'path';
-import { fileURLToPath } from 'url';
+const { spawn, execSync } = require('child_process');
+const http = require('http');
+const path = require('path');
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 function fetchJson(url, timeoutMs = 4000) {
@@ -51,13 +48,16 @@ async function main() {
   console.log('              IBVAP DEMO-DAY HIGH-ASSURANCE LAUNCHER');
   console.log('='.repeat(72));
 
-  // 1. Docker Compose PostgreSQL check
+  // 1. Mandatory PostgreSQL & Docker Check (Immediate Fail-Fast)
   console.log('\n[Phase 1] Ensuring PostgreSQL container is healthy...');
   try {
     execSync('docker compose up -d postgres', { cwd: ROOT_DIR, stdio: 'inherit' });
     console.log('✓ PostgreSQL container command executed.');
   } catch (err) {
-    console.warn('⚠️ Warning: docker compose command returned an issue. Continuing to health probe...');
+    console.error('\n' + '!'.repeat(72));
+    console.error('Start Docker Desktop, then run again.');
+    console.error('!'.repeat(72) + '\n');
+    process.exit(1);
   }
 
   // 2. Build Production Bundles
@@ -121,19 +121,13 @@ async function main() {
   const activeDb = typeof dbObj === 'object' ? (dbObj.engine || JSON.stringify(dbObj)) : String(dbObj || 'UNKNOWN');
   const isH2 = activeDb.toUpperCase().includes('H2');
   const isPostgres = activeDb.toLowerCase().includes('postgres') && !isH2;
-  const allowH2 = process.argv.includes('--allow-h2');
 
-  if (!isPostgres && !allowH2) {
+  if (!isPostgres) {
     console.error('\n' + '!'.repeat(72));
-    console.error(' [DEMO-DAY SAFETY WARNING] POSTGRESQL IS NOT THE ACTIVE DATABASE!');
+    console.error(' [DEMO-DAY SAFETY FAILURE] POSTGRESQL IS NOT THE ACTIVE DATABASE!');
     console.error(` Detected Engine: ${activeDb}`);
-    console.error(' The system is currently running on the embedded persistent H2 fallback.');
-    console.error(' PER PRD SECTION 13-14: For official jury evaluation, PostgreSQL is recommended.');
-    console.error(' Solution:');
-    console.error('   1. Ensure Docker Desktop is running.');
-    console.error('   2. Run: docker compose up -d postgres');
-    console.error('   3. Restart: npm run demo');
-    console.error(' (Or run with "node tools/demo-runner.js --allow-h2" to proceed in H2 fallback mode)');
+    console.error(' The demo mode strictly requires PostgreSQL per PRD Sections 13-14.');
+    console.error('Start Docker Desktop, then run again.');
     console.error('!'.repeat(72) + '\n');
     process.exit(1);
   }

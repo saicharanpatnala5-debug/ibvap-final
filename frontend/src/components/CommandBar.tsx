@@ -32,9 +32,11 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   const [isCollapsed, setIsCollapsed] = useState(true);
   const speechRef = useRef<any>(null);
 
-  const criticalCount = alerts.filter(
-    (a) => (a.severity === 'critical' || a.riskScore >= 70) && a.status === 'active'
-  ).length;
+  const criticalCount = cameras.length === 0
+    ? 0
+    : alerts.filter(
+        (a) => (a.severity === 'critical' || a.riskScore >= 70) && a.status === 'active' && cameras.some((c) => c.id === a.cameraId)
+      ).length;
 
   // Keyboard shortcut listener: Cmd+K / Ctrl+K
   useEffect(() => {
@@ -105,11 +107,16 @@ export const CommandBar: React.FC<CommandBarProps> = ({
         >
           <Sparkles className="h-4 w-4 text-amber-400" />
           <span>AI Copilot (Ctrl+K)</span>
-          {criticalCount > 0 && (
-            <span className="rounded-full bg-red-950 border border-red-800 px-1.5 py-0.2 text-[10px] font-mono text-red-300">
-              {criticalCount}
-            </span>
-          )}
+          <span
+            id="copilot-collapsed-badge"
+            className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono border ${
+              criticalCount > 0
+                ? 'bg-red-950 border-red-800 text-red-300 font-bold'
+                : 'bg-neutral-800 border-neutral-700 text-neutral-400'
+            }`}
+          >
+            {criticalCount}
+          </span>
           <ChevronUp className="h-3.5 w-3.5 text-neutral-400" />
         </button>
       </div>
@@ -131,11 +138,16 @@ export const CommandBar: React.FC<CommandBarProps> = ({
         >
           <Sparkles className="h-4 w-4" />
           <span className="hidden sm:inline">AI Command</span>
-          {criticalCount > 0 && (
-            <span className="rounded-full bg-red-950 border border-red-800 px-1.5 text-[10px] font-mono text-red-300">
-              {criticalCount}
-            </span>
-          )}
+          <span
+            id="copilot-expanded-badge"
+            className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono border ${
+              criticalCount > 0
+                ? 'bg-red-950 border-red-800 text-red-300 font-bold'
+                : 'bg-neutral-800 border-neutral-700 text-neutral-400'
+            }`}
+          >
+            {criticalCount}
+          </span>
         </button>
 
         {/* Input Form */}

@@ -10,4 +10,5 @@ import java.util.List;
 public interface AlertIncidentRepository extends JpaRepository<AlertIncident, String> {
     List<AlertIncident> findByStatusOrderByTimestampDesc(String status);
     List<AlertIncident> findAllByOrderByTimestampDesc();
+    List<AlertIncident> findByCameraId(String cameraId);
 }

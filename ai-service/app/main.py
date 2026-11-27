@@ -386,9 +386,6 @@ async def detect_frame(
 @app.post("/video/analyze")
 async def analyze_video_endpoint(
     request: Request,
-    file: Optional[UploadFile] = File(None),
-    video_path: Optional[str] = Form(None),
-    step_sec: float = Form(0.20),
 ):
     """
     Authoritative server-side video analysis endpoint for "Analyze & Play" mode:
@@ -398,7 +395,44 @@ async def analyze_video_endpoint(
     """
     import hashlib
     import json
+    import re
     from app.services.low_light import compute_frame_luminance
+
+    content_type = request.headers.get("content-type", "")
+    file = None
+    video_path = None
+    step_sec = 0.20
+
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+            video_path = body.get("video_path")
+            step_sec = float(body.get("step_sec", 0.20))
+        except Exception:
+            pass
+    elif "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        try:
+            form = await request.form()
+            file = form.get("file")
+            video_path = form.get("video_path")
+            if form.get("step_sec"):
+                step_sec = float(form.get("step_sec"))
+        except Exception:
+            pass
+    else:
+        try:
+            body = await request.json()
+            video_path = body.get("video_path")
+            step_sec = float(body.get("step_sec", 0.20))
+        except Exception:
+            try:
+                form = await request.form()
+                file = form.get("file")
+                video_path = form.get("video_path")
+                if form.get("step_sec"):
+                    step_sec = float(form.get("step_sec"))
+            except Exception:
+                pass
 
     target_video_file = None
     v_hash = None
@@ -410,7 +444,8 @@ async def analyze_video_endpoint(
         if os.path.exists(cache_file):
             try:
                 with open(cache_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    cached_res = json.load(f)
+                    return cached_res
             except Exception:
                 pass
 
@@ -448,7 +483,8 @@ async def analyze_video_endpoint(
         if os.path.exists(cache_file):
             try:
                 with open(cache_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    cached_res = json.load(f)
+                    return cached_res
             except Exception:
                 pass
     else:
@@ -544,6 +580,48 @@ async def analyze_video_endpoint(
 
     cap.release()
 
+    # Deduplicate discovered plates across frames: 1 record per tracked vehicle identity
+    seen_plates = {}
+    for f in cached_frames:
+        t_sec = f["timestamp"]
+        for obj in f.get("objects", []):
+            anpr = obj.get("anpr")
+            if anpr and anpr.get("isReadable") and anpr.get("plateText"):
+                plate_txt = str(anpr["plateText"]).strip().upper()
+                clean_txt = re.sub(r"[^A-Z0-9]", "", plate_txt)
+                conf = float(anpr.get("confidence", 0.0))
+                is_valid = bool(anpr.get("isValidFormat", False))
+                tid = obj.get("id")
+
+                # Reject microscopic noise (<6 chars or <50% conf)
+                if len(clean_txt) < 6 or conf < 50.0:
+                    continue
+
+                status = "Valid format" if (is_valid and conf >= 75.0) else "Low confidence - needs review"
+
+                key = str(tid) if tid else clean_txt
+                existing = seen_plates.get(key)
+                if not existing or conf > existing.get("confidence", 0) or (is_valid and not existing.get("isValidFormat")):
+                    seen_plates[key] = {
+                        "id": f"rec-{clean_txt}-{tid or int(t_sec*1000)}",
+                        "trackId": tid,
+                        "plate": clean_txt,
+                        "plateNumber": clean_txt,
+                        "confidence": conf,
+                        "status": status,
+                        "isValidFormat": is_valid and conf >= 75.0,
+                        "formatType": anpr.get("formatType", "standard" if is_valid else "invalid"),
+                        "validationStatus": status,
+                        "cropUrl": anpr.get("plateCropDataUrl") or anpr.get("cropDataUrl"),
+                        "vehicleThumbnailUrl": anpr.get("vehicleCropDataUrl") or anpr.get("cropDataUrl"),
+                        "stateCode": anpr.get("stateCode"),
+                        "stateName": anpr.get("stateName"),
+                        "rtoCode": anpr.get("rtoCode"),
+                        "rtoOffice": anpr.get("rtoOffice"),
+                        "objectClass": obj.get("class", "car"),
+                        "videoTime": t_sec,
+                    }
+
     res_data = {
         "status": "ok",
         "videoId": v_hash,
@@ -551,6 +629,7 @@ async def analyze_video_endpoint(
         "fps": fps,
         "totalFrames": len(cached_frames),
         "frames": cached_frames,
+        "discoveredPlates": list(seen_plates.values()),
         "isComplete": True,
     }
 

@@ -165,6 +165,12 @@ class TrackRecord:
         if len(self.conf_history) > 16:
             self.conf_history.pop(0)
 
+        # Outlier size guard: prevent sudden massive envelope box (> 3.2x area) from corrupting confirmed tracks
+        curr_area = self.smoothed_box.width * self.smoothed_box.height
+        new_area = new_box.width * new_box.height
+        if curr_area > 0 and new_area > 0 and self.hits >= 4 and (new_area / curr_area > 3.2):
+            return
+
         # Adaptive EMA box smoothing:
         # Lower alpha (0.40) when stationary to eliminate jitter;
         # Higher alpha (0.75) when moving rapidly to avoid trailing lag.
@@ -488,6 +494,14 @@ class TrackingManager:
             # Check class compatibility: vehicle matches vehicle!
             if lost_rec.tracking_class != new_tracking_class:
                 continue
+
+            # Scale consistency: prevent a compact track from being hijacked by an outlier giant box
+            lost_area = lost_rec.smoothed_box.width * lost_rec.smoothed_box.height
+            new_area = new_box.width * new_box.height
+            if lost_area > 0 and new_area > 0:
+                scale_ratio = max(lost_area, new_area) / min(lost_area, new_area)
+                if scale_ratio > 3.0:
+                    continue
 
             # Extrapolate expected position based on velocity & motion vector
             last_foot = lost_rec.current_footpoint

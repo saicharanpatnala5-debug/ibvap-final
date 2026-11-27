@@ -141,10 +141,21 @@ export const Navbar: React.FC<NavbarProps> = ({
                       {item.badge}
                     </span>
                   )}
-                  {item.count !== undefined && item.count > 0 && (
-                    <span className={`ml-0.5 rounded-full border px-1.5 py-0.2 font-mono text-[10px] ${item.countClass}`}>
-                      {item.count}
+                  {item.id === 'alerts' ? (
+                    <span
+                      id="navbar-alerts-badge"
+                      className={`ml-0.5 rounded-full border px-1.5 py-0.2 font-mono text-[10px] ${
+                        (item.count || 0) > 0 ? item.countClass : 'bg-neutral-800 border-neutral-700 text-neutral-400'
+                      }`}
+                    >
+                      {item.count || 0}
                     </span>
+                  ) : (
+                    item.count !== undefined && item.count > 0 && (
+                      <span className={`ml-0.5 rounded-full border px-1.5 py-0.2 font-mono text-[10px] ${item.countClass}`}>
+                        {item.count}
+                      </span>
+                    )
                   )}
                 </button>
               );
@@ -228,10 +239,18 @@ export const Navbar: React.FC<NavbarProps> = ({
                   {item.badge}
                 </span>
               )}
-              {item.count !== undefined && item.count > 0 && (
-                <span className="rounded-full bg-neutral-800 px-1 font-mono text-[10px] text-neutral-300">
-                  {item.count}
+              {item.id === 'alerts' ? (
+                <span className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
+                  (item.count || 0) > 0 ? 'bg-red-950 border border-red-800 text-red-300 font-bold' : 'bg-neutral-800 border border-neutral-700 text-neutral-400'
+                }`}>
+                  {item.count || 0}
                 </span>
+              ) : (
+                item.count !== undefined && item.count > 0 && (
+                  <span className="rounded-full bg-neutral-800 px-1 font-mono text-[10px] text-neutral-300">
+                    {item.count}
+                  </span>
+                )
               )}
             </button>
           );

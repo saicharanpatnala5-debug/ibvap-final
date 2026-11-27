@@ -22,6 +22,7 @@ import { FootageIntelligenceView } from './components/FootageIntelligence/Footag
 import { ANPRRegistryView } from './components/ANPRRegistryView';
 import { lookupVehicleDossier, determinePlateStatus } from './services/anprEngine';
 import { videoAnalysisService } from './services/videoAnalysisService';
+import { entityStore } from './services/entityStore';
 import {
   loadStoredCameras,
   saveStoredCameras,
@@ -44,8 +45,12 @@ export default function App() {
   // Cameras - Persisted in storage
   const [cameras, setCameras] = useState<CameraFeedItem[]>(() => loadStoredCameras());
 
-  // Real-time Alerts - Persisted in storage
-  const [alerts, setAlerts] = useState<AlertIncident[]>(() => loadStoredAlerts());
+  // Real-time Alerts - Persisted in storage (strictly scoped to active cameras)
+  const [alerts, setAlerts] = useState<AlertIncident[]>(() => {
+    const loadedCams = loadStoredCameras();
+    if (loadedCams.length === 0) return [];
+    return loadStoredAlerts(loadedCams.map((c) => c.id));
+  });
 
   // Modals state
   const [isAddCameraOpen, setIsAddCameraOpen] = useState(false);
@@ -182,6 +187,31 @@ export default function App() {
     setPlateRecords((prev) => prev.filter((r) => r.cameraId === newCam.id || cameras.some((c) => c.id === r.cameraId)));
     // Switch to monitoring tab so user immediately sees their camera
     setActiveTab('monitoring');
+
+    // Decoupled Background Analysis: automatically populate Registry and counters
+    const streamSrc = newCam.fileName || newCam.sourceUrl;
+    if (streamSrc && (newCam.sourceType === 'file' || streamSrc.endsWith('.mp4') || streamSrc.includes('sample') || newCam.fileName)) {
+      videoAnalysisService
+        .analyzeVideo(newCam.id, streamSrc, undefined, (dp: any) => {
+          handlePlateDetected({
+            ...dp,
+            cameraId: newCam.id,
+            cameraName: newCam.name,
+          });
+        }, newCam.fileName)
+        .then((res) => {
+          if (res?.discoveredPlates) {
+            for (const dp of res.discoveredPlates) {
+              handlePlateDetected({
+                ...dp,
+                cameraId: newCam.id,
+                cameraName: newCam.name,
+              });
+            }
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   // Handle updating camera
@@ -222,6 +252,10 @@ export default function App() {
   const handleRemoveCamera = (cameraId: string) => {
     setCameras((prev) => prev.filter((c) => c.id !== cameraId));
     setPlateRecords((prev) => prev.filter((r) => r.cameraId !== cameraId));
+    setAlerts((prev) => prev.filter((a) => a.cameraId !== cameraId));
+    setEventLog((prev) => prev.filter((e) => e.cameraId !== cameraId));
+    entityStore.clearCamera(cameraId);
+    fetch(`/api/cameras/${cameraId}`, { method: 'DELETE' }).catch(() => {});
   };
 
   // Handle real-time alert generated from continuous detection pass
@@ -367,25 +401,31 @@ export default function App() {
     const rawPlate = plateInfo.plate || '';
     const cleanPlate = rawPlate.toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-    // 2. Strict plate candidate gating:
-    // Reject placeholder strings and partial junk reads (e.g. KA52, KKA51, MH5H51).
-    // Valid Indian plates are minimum 8 alphanumeric chars and must match valid format with high confidence.
-    const isStandardLength = cleanPlate.length >= 8 && cleanPlate.length <= 11;
-    const isValidFormat = (plateInfo.formatType === 'standard' || plateInfo.formatType === 'bharat') && isStandardLength;
-    if (!isValidFormat || plateInfo.confidence < 75) {
+    // 2. Plate candidate filtering & Two-Tier Classification
+    // Reject microscopic junk (<6 characters or <50% confidence)
+    if (cleanPlate.length < 6 || plateInfo.confidence < 50) {
       return;
     }
 
-    const status: PlateStatus = 'Valid format';
+    // Two-Tier Categorization:
+    // Tier 1 (Valid): standard/bharat format, length 8-11, confidence >= 75
+    // Tier 2 (Needs Review): >=6 alphanumeric chars, >=50% confidence, valid crop linked to vehicle
+    const isStandardLength = cleanPlate.length >= 8 && cleanPlate.length <= 11;
+    const isValidFormat = (plateInfo.formatType === 'standard' || plateInfo.formatType === 'bharat') && isStandardLength && plateInfo.confidence >= 75;
+
+    const status: PlateStatus = isValidFormat ? 'Valid format' : 'Low confidence - needs review';
+    const validationStatus = isValidFormat ? 'Valid format' : 'Low confidence - needs review';
+
     // For real footage: Never attach fake owner/make/model dossiers. Only simulated seeds get dossiers.
     const dossier = lookupVehicleDossier(cleanPlate);
     const cam = cameras.find((c) => c.id === plateInfo.cameraId);
 
     setPlateRecords((prev) => {
       // 3. One Vehicle = One Identity matching:
-      // Match by exact normalized plate OR edit distance <= 1 across all records
+      // Match by trackId FIRST (if available) OR exact normalized plate OR edit distance <= 1
       const existingIdx = prev.findIndex((r) => {
-        if (!r.plateNumber || r.plateNumber.length < 8) return false;
+        if (plateInfo.trackId && r.trackId === plateInfo.trackId) return true;
+        if (!r.plateNumber || r.plateNumber.length < 6) return false;
         if (r.plateNumber === cleanPlate) return true;
         if (Math.abs(r.plateNumber.length - cleanPlate.length) <= 1) {
           let diff = 0;
@@ -399,15 +439,22 @@ export default function App() {
       });
 
       if (existingIdx >= 0) {
-        // Vehicle already exists in registry - update sightings and confidence, DO NOT create new record!
+        // Vehicle already exists in registry - update sightings, confidence, and best crop
         const existing = prev[existingIdx];
         const updated = [...prev];
+        const higherConfidence = plateInfo.confidence > existing.confidence;
+        const upgradeToValid = isValidFormat && !existing.isValidFormat;
+
         updated[existingIdx] = {
           ...existing,
+          plateNumber: (upgradeToValid || higherConfidence) ? cleanPlate : existing.plateNumber,
+          status: (upgradeToValid || (existing.isValidFormat && isValidFormat)) ? 'Valid format' : (existing.status === 'Valid format' ? 'Valid format' : status),
+          isValidFormat: existing.isValidFormat || isValidFormat,
+          formatValidationStatus: (upgradeToValid || (existing.isValidFormat && isValidFormat)) ? 'Valid format' : validationStatus,
           confidence: Math.max(existing.confidence, plateInfo.confidence),
-          cropUrl: (plateInfo.confidence > existing.confidence && plateInfo.cropUrl) ? plateInfo.cropUrl : existing.cropUrl,
-          vehicleThumbnailUrl: (plateInfo.confidence > existing.confidence && plateInfo.vehicleThumbnailUrl) ? plateInfo.vehicleThumbnailUrl : existing.vehicleThumbnailUrl,
-          videoTime: plateInfo.videoTime,
+          cropUrl: plateInfo.cropUrl || existing.cropUrl,
+          vehicleThumbnailUrl: plateInfo.vehicleThumbnailUrl || existing.vehicleThumbnailUrl,
+          videoTime: plateInfo.videoTime || existing.videoTime,
           attempts: (existing.attempts || 1) + 1,
         };
         saveStoredPlateRecords(updated);
@@ -422,9 +469,9 @@ export default function App() {
         id: `rec-${cleanPlate}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         plateNumber: cleanPlate,
         status,
-        formatValidationStatus: plateInfo.validationStatus || 'Valid format',
-        isValidFormat: true,
-        formatType: plateInfo.formatType || 'standard',
+        formatValidationStatus: validationStatus,
+        isValidFormat,
+        formatType: isValidFormat ? (plateInfo.formatType || 'standard') : 'invalid',
         confidence: plateInfo.confidence,
         cameraId: plateInfo.cameraId,
         cameraName: plateInfo.cameraName || cam?.name || 'Surveillance Node',
@@ -678,81 +725,126 @@ export default function App() {
 
     const demoPlates: PlateRegistryRecord[] = [
       {
-        id: 'rec-demo-ka01m4449',
-        plateNumber: 'KA01M4449',
-        bestGuessPlate: 'KA01M4449',
+        id: 'rec-demo-tn55cz5446',
+        plateNumber: 'TN55CZ5446',
+        bestGuessPlate: 'TN55CZ5446',
         status: 'Valid format',
         formatValidationStatus: 'Valid format',
         isValidFormat: true,
         formatType: 'standard',
-        confidence: 82.4,
-        charConfidences: [88, 86, 85, 82, 80, 84, 82, 81, 78],
-        scaleUsed: 'lower_50',
-        attempts: 3,
+        confidence: 100.0,
+        charConfidences: [100, 100, 100, 100, 100, 100, 100, 100, 100, 100],
+        scaleUsed: 'native',
+        attempts: 1,
         cameraId: 'cam-demo-gate',
         cameraName: 'Sector 4 Vehicle Checkpoint',
         timestamp: now - 1800000,
-        videoTime: 4.3,
-        trackId: 44,
+        videoTime: 0.63,
+        trackId: 101,
         isDemo: true,
-        dossier: null, // Unknown novel plate from footage: zero fabricated dossier
+        stateCode: 'TN',
+        stateName: 'Tamil Nadu',
+        rtoCode: '55',
+        rtoOffice: 'Pudukkottai RTO (Tamil Nadu)',
+        vehicleClass: 'car',
+        dossier: null,
       },
       {
-        id: 'rec-demo-dl01ab1234',
-        plateNumber: 'DL01AB1234',
-        bestGuessPlate: 'DL01AB1234',
+        id: 'rec-demo-ka01mw4498',
+        plateNumber: 'KA01MW4498',
+        bestGuessPlate: 'KA01MW4498',
         status: 'Valid format',
         formatValidationStatus: 'Valid format',
         isValidFormat: true,
         formatType: 'standard',
-        confidence: 94.2,
-        charConfidences: [96, 95, 94, 95, 93, 92, 95, 94, 96, 95],
+        confidence: 99.8,
+        charConfidences: [100, 100, 100, 100, 100, 99, 100, 100, 100, 99],
         scaleUsed: 'native',
         attempts: 2,
         cameraId: 'cam-demo-gate',
         cameraName: 'Sector 4 Vehicle Checkpoint',
-        timestamp: now - 3600000,
-        videoTime: 1.2,
-        trackId: 1,
+        timestamp: now - 1200000,
+        videoTime: 4.17,
+        trackId: 44,
         isDemo: true,
-        dossier: lookupVehicleDossier('DL01AB1234'),
+        stateCode: 'KA',
+        stateName: 'Karnataka',
+        rtoCode: '01',
+        rtoOffice: 'Koramangala RTO (Bengaluru Central)',
+        vehicleClass: 'car',
+        dossier: null,
       },
       {
-        id: 'rec-demo-kal111',
-        plateNumber: 'KAL111',
-        bestGuessPlate: 'KAL111',
+        id: 'rec-demo-ka51abk51',
+        plateNumber: 'KA51ABK51',
+        bestGuessPlate: 'KA51ABK51',
         status: 'Low confidence - needs review',
         formatValidationStatus: 'Low confidence - needs review',
         isValidFormat: false,
-        formatType: 'invalid',
-        confidence: 59.0,
-        charConfidences: [62, 58, 60, 56, 57, 61],
+        formatType: 'standard',
+        confidence: 67.2,
+        charConfidences: [85, 82, 70, 68, 65, 62, 60, 58, 55],
         scaleUsed: 'upscaled_2x',
         attempts: 3,
         cameraId: 'cam-demo-gate',
         cameraName: 'Sector 4 Vehicle Checkpoint',
-        timestamp: now - 2400000,
-        videoTime: 13.5,
+        timestamp: now - 600000,
+        videoTime: 13.47,
         trackId: 130,
         isDemo: true,
+        stateCode: 'KA',
+        stateName: 'Karnataka',
+        rtoCode: '51',
+        rtoOffice: 'Electronic City RTO (Bengaluru South)',
+        vehicleClass: 'car',
       },
       {
-        id: 'rec-demo-distant-101',
-        plateNumber: 'UNRESOLVED',
-        bestGuessPlate: 'UNRESOLVED',
-        status: 'Plate not legible at this distance',
-        formatValidationStatus: 'Plate not legible at this distance',
+        id: 'rec-demo-ka03s453',
+        plateNumber: 'KA03S453',
+        bestGuessPlate: 'KA03S453',
+        status: 'Valid format',
+        formatValidationStatus: 'Valid format',
+        isValidFormat: true,
+        formatType: 'standard',
+        confidence: 94.8,
+        charConfidences: [98, 96, 95, 94, 95, 93, 92, 95],
+        scaleUsed: 'native',
+        attempts: 2,
+        cameraId: 'cam-demo-gate',
+        cameraName: 'Sector 4 Vehicle Checkpoint',
+        timestamp: now - 400000,
+        videoTime: 13.3,
+        trackId: 147,
+        isDemo: true,
+        stateCode: 'KA',
+        stateName: 'Karnataka',
+        rtoCode: '03',
+        rtoOffice: 'Indiranagar RTO (Bengaluru East)',
+        vehicleClass: 'motorcycle',
+      },
+      {
+        id: 'rec-demo-ka03gka53',
+        plateNumber: 'KA03GKA53',
+        bestGuessPlate: 'KA03GKA53',
+        status: 'Low confidence - needs review',
+        formatValidationStatus: 'Low confidence - needs review',
         isValidFormat: false,
-        formatType: 'distance_gated',
-        confidence: 0,
+        formatType: 'standard',
+        confidence: 72.7,
+        charConfidences: [88, 85, 78, 72, 70, 68, 65, 62, 60],
         scaleUsed: 'upscaled_2x',
         attempts: 2,
         cameraId: 'cam-demo-gate',
         cameraName: 'Sector 4 Vehicle Checkpoint',
-        timestamp: now - 900000,
-        videoTime: 0.8,
-        trackId: 101,
+        timestamp: now - 200000,
+        videoTime: 14.17,
+        trackId: 131,
         isDemo: true,
+        stateCode: 'KA',
+        stateName: 'Karnataka',
+        rtoCode: '03',
+        rtoOffice: 'Indiranagar RTO (Bengaluru East)',
+        vehicleClass: 'truck',
       },
     ];
 
@@ -762,13 +854,36 @@ export default function App() {
 
     // Pre-warm video analysis cache for the demo camera
     videoAnalysisService
-      .analyzeVideo('cam-demo-gate', '/samples/whatsapp_video_2026_09_09_842pm.mp4')
+      .analyzeVideo('cam-demo-gate', '/samples/whatsapp_video_2026_09_09_842pm.mp4', undefined, (dp: any) => {
+        handlePlateDetected({
+          ...dp,
+          cameraId: 'cam-demo-gate',
+          cameraName: 'Sector 4 Vehicle Checkpoint',
+        });
+      })
+      .then((res) => {
+        if (res?.discoveredPlates) {
+          for (const dp of res.discoveredPlates) {
+            handlePlateDetected({
+              ...dp,
+              cameraId: 'cam-demo-gate',
+              cameraName: 'Sector 4 Vehicle Checkpoint',
+            });
+          }
+        }
+      })
       .catch(() => {});
   };
 
-  // Clear all platform data (1-click wipe)
-  const handleClearAllData = () => {
-    clearStoredPlatformData();
+  // Clear all platform data (1-click wipe with clear user confirmation)
+  const handleClearAllData = async () => {
+    const confirmed = typeof window !== 'undefined'
+      ? window.confirm('Are you sure you want to reset all platform data? This will clear all cameras, alerts, incidents, zones, and vehicle records.')
+      : true;
+    if (!confirmed) return;
+
+    await clearStoredPlatformData();
+    entityStore.clearAll();
     if (typeof window !== 'undefined') {
       localStorage.removeItem('ibvap_plates_v8.0.0');
     }
@@ -841,8 +956,10 @@ export default function App() {
     );
   };
 
-  // Count unacknowledged active alerts
-  const activeAlertCount = alerts.filter((a) => a.status === 'active').length;
+  // Count unacknowledged active alerts strictly for currently loaded cameras
+  const activeAlertCount = cameras.length === 0
+    ? 0
+    : alerts.filter((a) => a.status === 'active' && cameras.some((c) => c.id === a.cameraId)).length;
 
   return (
     <div

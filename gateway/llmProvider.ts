@@ -134,15 +134,25 @@ export async function probeProvider(
   try {
     if (provider === 'gemini') {
       const client = new GoogleGenAI({ apiKey });
-      const probe = await client.models.generateContent({
-        model: chosenModel,
-        contents: 'ping',
-        config: { maxOutputTokens: 1 },
-      });
-      if (probe) {
-        return { success: true, model: chosenModel };
+      const candidates = model?.trim()
+        ? [model.trim()]
+        : ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+      let lastErr = 'Empty probe response from Gemini.';
+      for (const cand of candidates) {
+        try {
+          const probe = await client.models.generateContent({
+            model: cand,
+            contents: 'ping',
+            config: { maxOutputTokens: 1 },
+          });
+          if (probe) {
+            return { success: true, model: cand };
+          }
+        } catch (candErr: any) {
+          lastErr = candErr?.message || String(candErr);
+        }
       }
-      return { success: false, model: chosenModel, error: 'Empty probe response from Gemini.' };
+      return { success: false, model: chosenModel, error: lastErr };
     }
 
     if (provider === 'openai_compatible') {

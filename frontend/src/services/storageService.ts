@@ -117,10 +117,11 @@ export function cleanCameraName(rawName: string, fallbackIndex = 1): string {
 
 /**
  * 1-Click Platform Reset:
- * Clears ALL browser storage (localStorage and sessionStorage)
- * and resets backend core-service tables via /api/demo/clear.
+ * Clears ALL browser storage (localStorage, sessionStorage, and IndexedDB)
+ * and resets backend core-service tables via /api/demo/clear while preserving
+ * a durable audit entry.
  */
-export function clearStoredPlatformData() {
+export async function clearStoredPlatformData(): Promise<void> {
   if (typeof window === 'undefined') return;
   try {
     localStorage.clear();
@@ -128,10 +129,31 @@ export function clearStoredPlatformData() {
   } catch (err) {
     console.warn('[IBVAP Storage] Error clearing web storage:', err);
   }
-  // Clear backend tables
-  fetch('/api/demo/clear', { method: 'POST' }).catch((err) => {
+
+  // Clear IndexedDB databases
+  try {
+    if (window.indexedDB && typeof window.indexedDB.databases === 'function') {
+      const dbs = await window.indexedDB.databases();
+      for (const db of dbs) {
+        if (db.name) {
+          window.indexedDB.deleteDatabase(db.name);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[IBVAP Storage] Error clearing IndexedDB:', err);
+  }
+
+  // Clear backend tables with durable audit logging
+  try {
+    await fetch('/api/demo/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operator: 'operator' }),
+    });
+  } catch (err) {
     console.warn('[IBVAP Storage] Failed to clear core-service tables:', err);
-  });
+  }
 }
 
 // -------------------------------------------------------------
@@ -175,13 +197,41 @@ export function saveStoredCameras(cameras: CameraFeedItem[]) {
 // REAL-TIME ALERTS
 // -------------------------------------------------------------
 
-export function loadStoredAlerts(): AlertIncident[] {
+export function loadStoredAlerts(validCameraIds?: string[]): AlertIncident[] {
   if (typeof window === 'undefined') return [];
-  return safeJsonParseVersioned<AlertIncident[]>(
+  const stored = safeJsonParseVersioned<AlertIncident[]>(
     localStorage.getItem(STORAGE_KEYS.ALERTS),
     [],
     STORAGE_KEYS.ALERTS
   );
+
+  // Filter out any obsolete alerts belonging to the removed watchlist feature or with fabricated text
+  const sanitized = stored.filter((a) => {
+    if (!a || !a.id) return false;
+    const desc = (a.description || '').toLowerCase();
+    const title = (a.title || '').toLowerCase();
+    if (
+      desc.includes('law enforcement watchlist') ||
+      desc.includes('hr51az3919') ||
+      title.includes('hr51az3919') ||
+      a.id.includes('alert-legacy-')
+    ) {
+      return false;
+    }
+    // Prevent orphaned alerts: discard alerts whose camera no longer exists
+    if (validCameraIds !== undefined) {
+      if (validCameraIds.length === 0) return false;
+      return validCameraIds.includes(a.cameraId);
+    }
+    return true;
+  });
+
+  // If items were purged, resave clean list immediately
+  if (sanitized.length !== stored.length) {
+    saveStoredAlerts(sanitized);
+  }
+
+  return sanitized;
 }
 
 export function saveStoredAlerts(alerts: AlertIncident[], maxItems = 80) {

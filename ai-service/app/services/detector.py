@@ -196,66 +196,78 @@ class SurveillanceDetector:
             cand_cls = cand.get("class", "").lower()
             should_keep = True
 
-            for kept in selected:
+            for i, kept in enumerate(selected):
                 b2 = kept["bbox"]
                 kept_cls = kept.get("class", "").lower()
+                kept_area = b2.width * b2.height
 
-                # IoU
+                # Intersection calculation
                 xA = max(b1.x, b2.x)
                 yA = max(b1.y, b2.y)
                 xB = min(b1.x + b1.width, b2.x + b2.width)
                 yB = min(b1.y + b1.height, b2.y + b2.height)
                 inter = max(0.0, xB - xA) * max(0.0, yB - yA)
-                union = cand_area + (b2.width * b2.height) - inter
-                iou = inter / union if union > 0 else 0.0
 
-                # Class-agnostic NMS
+                if inter <= 0:
+                    continue
+
+                smaller_area = min(cand_area, kept_area)
+                larger_area = max(cand_area, kept_area)
+                ios = inter / smaller_area if smaller_area > 0 else 0.0
+                union = cand_area + kept_area - inter
+                iou = inter / union if union > 0 else 0.0
+                containment = inter / cand_area if cand_area > 0 else 0.0
+
+                is_cand_four_wheel = cand_cls in ["car", "truck", "bus", "truck/bus", "auto-rickshaw", "three-wheeler", "van"]
+                is_kept_four_wheel = kept_cls in ["car", "truck", "bus", "truck/bus", "auto-rickshaw", "three-wheeler", "van"]
+
+                # 1. Enveloping Giant Box Suppression (Intersection over Smaller Area >= 0.65)
+                # When a huge hallucinated box covers a compact real vehicle box (> 2.5x area ratio),
+                # always suppress the giant envelope box in favor of the tight vehicle hull.
+                if is_cand_four_wheel and is_kept_four_wheel and ios >= 0.65:
+                    if larger_area >= 2.5 * smaller_area:
+                        if cand_area > kept_area:
+                            # Candidate is the giant hallucinated box -> reject candidate
+                            should_keep = False
+                            break
+                        else:
+                            # Kept was the giant hallucinated box -> replace with tight real vehicle candidate
+                            selected[i] = cand
+                            should_keep = False
+                            break
+                    elif iou > iou_thresh:
+                        should_keep = False
+                        break
+
+                # 2. Standard Class-Agnostic NMS
                 if iou > iou_thresh:
-                    # Allow person + two-wheeler only
+                    # Allow person + two-wheeler only (handled below)
                     is_rider_pair = (cand_cls == "person" and kept_cls in ["motorcycle", "bicycle", "two-wheeler"]) or \
                                     (kept_cls == "person" and cand_cls in ["motorcycle", "bicycle", "two-wheeler"])
                     if not is_rider_pair:
                         should_keep = False
                         break
 
-                # Footpoint and center-aware containment suppression:
-                # - Center outside vehicle: NEVER suppress.
-                # - Footpoint touching pavement (stepping out/walking beside): NEVER suppress.
-                # - Only true in-cabin reflections/driver artifacts strictly suspended above bumper are filtered.
-                if cand_area > 0 and inter > 0:
+                # 3. Person and Two-Wheeler reflection / in-cabin suppression on 4-wheel vehicles:
+                # Suppresses false-positive person/motorcycle reflections on dark SUV/car surfaces.
+                # Never suppress real pedestrians/riders whose feet touch the pavement beside/under the car.
+                is_cand_suspect = cand_cls in ["person", "motorcycle", "bicycle", "two-wheeler"]
+                if is_cand_suspect and is_kept_four_wheel and cand_area > 0:
                     containment = inter / cand_area
-                    is_pedestrian = cand_cls == "person"
-                    is_four_wheel = kept_cls in ["car", "truck", "bus", "truck/bus", "auto-rickshaw", "three-wheeler", "van"]
+                    foot_x = b1.x + b1.width * 0.5
+                    foot_y = b1.y + b1.height
+                    kept_bottom_y = b2.y + b2.height
 
-                    if is_pedestrian and is_four_wheel:
-                        cand_b = cand["bbox"]
-                        kept_b = kept["bbox"]
+                    # If feet touch the road/pavement near or below the vehicle bumper, or outside the hull width, keep it
+                    reaches_pavement = (foot_y >= (kept_bottom_y - b2.height * 0.08)) or (foot_x < b2.x) or (foot_x > b2.x + b2.width)
 
-                        # Rule 1: Never suppress a person whose box centre is outside the vehicle box
-                        cand_cx = cand_b.x + cand_b.width * 0.5
-                        cand_cy = cand_b.y + cand_b.height * 0.5
-                        center_inside_veh = (cand_cx >= kept_b.x) and (cand_cx <= kept_b.x + kept_b.width) and \
-                                            (cand_cy >= kept_b.y) and (cand_cy <= kept_b.y + kept_b.height)
-                        if not center_inside_veh:
-                            continue
-
-                        foot_x = cand_b.x + cand_b.width * 0.5
-                        foot_y = cand_b.y + cand_b.height
-                        kept_bottom_y = kept_b.y + kept_b.height
-
-                        # Rule 2: If pedestrian's feet touch pavement, or they are beside/leaving vehicle, do not suppress
-                        foot_on_pavement = (foot_y >= (kept_bottom_y - kept_b.height * 0.15)) or (foot_x < kept_b.x) or (foot_x > kept_b.x + kept_b.width)
-                        if foot_on_pavement:
-                            continue
-
-                        # In-cabin check: footpoint suspended inside cabin zone (15% to 75% of vehicle height)
-                        in_cabin_zone = (foot_y >= (kept_b.y + kept_b.height * 0.15)) and (foot_y <= (kept_b.y + kept_b.height * 0.75))
-                        if in_cabin_zone and containment >= 0.80:
-                            should_keep = False
-                            break
-                    elif containment >= 0.85:
+                    if containment >= 0.60 and not reaches_pavement:
+                        # Reflection or in-cabin driver/passenger artifact on vehicle surface
                         should_keep = False
                         break
+                elif containment >= 0.85:
+                    should_keep = False
+                    break
 
             if should_keep:
                 selected.append(cand)
@@ -296,7 +308,8 @@ class SurveillanceDetector:
             max_iou = 0.0
 
             for p in persons:
-                if p["id"] in fused_person_ids:
+                p_id = p.get("id", id(p))
+                if p_id in fused_person_ids:
                     continue
                 pb = p["bbox"]
                 px1, py1 = pb.x, pb.y
@@ -318,13 +331,8 @@ class SurveillanceDetector:
                             matched_person = p
 
             if matched_person is not None:
-                fused_person_ids.add(matched_person["id"])
-                # Associate rider explicitly as 'rider'
-                rider_entity = dict(matched_person)
-                rider_entity["class"] = "rider"
-                rider_entity["associatedVehicleId"] = bike["id"]
-                mapped_two_wheelers.append(rider_entity)
-
+                fused_person_ids.add(matched_person.get("id", id(matched_person)))
+                # Fuse rider and two-wheeler into a single unified entity
                 pb = matched_person["bbox"]
                 ux1 = min(bb.x, pb.x)
                 uy1 = min(bb.y, pb.y)
@@ -338,13 +346,14 @@ class SurveillanceDetector:
                 )
                 bike["conf"] = max(bike["conf"], matched_person["conf"])
                 bike["class"] = "two-wheeler"
+                bike["is_rider"] = True
             else:
                 bike["class"] = "two-wheeler"
             mapped_two_wheelers.append(bike)
 
         mapped_pedestrians = []
         for p in persons:
-            if p["id"] not in fused_person_ids:
+            if p.get("id", id(p)) not in fused_person_ids:
                 p["class"] = "pedestrian"
                 mapped_pedestrians.append(p)
 

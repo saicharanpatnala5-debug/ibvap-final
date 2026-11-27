@@ -730,11 +730,49 @@ export function applyNmsDetections(
 
   for (const candidate of sorted) {
     let shouldKeep = true;
+    const candArea = candidate.bbox.width * candidate.bbox.height;
 
-    for (const kept of selected) {
+    for (let i = 0; i < selected.length; i++) {
+      const kept = selected[i];
+      const keptArea = kept.bbox.width * kept.bbox.height;
       const iou = calculateIoU(candidate.bbox, kept.bbox);
 
-      // 1. Class-Agnostic NMS: if two boxes overlap heavily, keep higher confidence
+      const xA = Math.max(candidate.bbox.x, kept.bbox.x);
+      const yA = Math.max(candidate.bbox.y, kept.bbox.y);
+      const xB = Math.min(candidate.bbox.x + candidate.bbox.width, kept.bbox.x + kept.bbox.width);
+      const yB = Math.min(candidate.bbox.y + candidate.bbox.height, kept.bbox.y + kept.bbox.height);
+      const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
+
+      if (interArea <= 0) continue;
+
+      const smallerArea = Math.min(candArea, keptArea);
+      const largerArea = Math.max(candArea, keptArea);
+      const ios = smallerArea > 0 ? interArea / smallerArea : 0;
+
+      const fourWheelClasses = ['car', 'truck', 'bus', 'truck/bus', 'auto-rickshaw', 'three-wheeler'];
+      const isCandFourWheel = fourWheelClasses.includes(candidate.class);
+      const isKeptFourWheel = fourWheelClasses.includes(kept.class);
+
+      // 1. Enveloping Giant Box Suppression (Intersection over Smaller Area >= 0.65)
+      // When a huge hallucinated box covers a compact real vehicle box (> 2.5x area ratio),
+      // always suppress the giant envelope box in favor of the tight vehicle hull.
+      if (isCandFourWheel && isKeptFourWheel && ios >= 0.65) {
+        if (largerArea >= 2.5 * smallerArea) {
+          if (candArea > keptArea) {
+            shouldKeep = false;
+            break;
+          } else {
+            selected[i] = candidate;
+            shouldKeep = false;
+            break;
+          }
+        } else if (iou > iouThreshold) {
+          shouldKeep = false;
+          break;
+        }
+      }
+
+      // 2. Class-Agnostic NMS: if two boxes overlap heavily, keep higher confidence
       if (iou > iouThreshold) {
         const isRiderPair =
           (candidate.class === 'person' && ['two-wheeler', 'motorcycle', 'bicycle'].includes(kept.class)) ||
@@ -745,48 +783,24 @@ export function applyNmsDetections(
         }
       }
 
-      // 2. Footpoint-Aware Containment Suppression:
-      // Computes intersection area and checks entity footpoint relative to pavement.
-      // A pedestrian walking on the road in front of/behind a car is PRESERVED.
-      // Only true in-cabin reflections/driver artifacts suspended above the bumper are filtered.
-      const xA = Math.max(candidate.bbox.x, kept.bbox.x);
-      const yA = Math.max(candidate.bbox.y, kept.bbox.y);
-      const xB = Math.min(candidate.bbox.x + candidate.bbox.width, kept.bbox.x + kept.bbox.width);
-      const yB = Math.min(candidate.bbox.y + candidate.bbox.height, kept.bbox.y + kept.bbox.height);
-      const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
-      const candArea = candidate.bbox.width * candidate.bbox.height;
-
+      // 3. Person and Two-Wheeler reflection / in-cabin suppression on 4-wheel vehicles:
+      // Suppresses false-positive person/motorcycle reflections on dark SUV/car surfaces.
+      // Never suppress real pedestrians/riders whose feet touch the pavement beside/under the car.
       if (candArea > 0 && interArea > 0) {
         const containment = interArea / candArea;
-
-        // Footpoint check (bottom-center of candidate object)
         const footX = candidate.bbox.x + candidate.bbox.width * 0.5;
         const footY = candidate.bbox.y + candidate.bbox.height;
         const keptBottomY = kept.bbox.y + kept.bbox.height;
 
-        const isPedestrian = candidate.class === 'person';
-        const isFourWheelVehicle = ['car', 'truck', 'bus', 'truck/bus', 'auto-rickshaw', 'three-wheeler'].includes(kept.class);
+        const isSuspect = candidate.class === 'person' || ['two-wheeler', 'motorcycle', 'bicycle'].includes(candidate.class);
 
-        if (isPedestrian && isFourWheelVehicle) {
-          // If the person's footpoint touches the road (near or below the vehicle's bottom boundary, or outside the car horizontally),
-          // this is a REAL pedestrian walking on the pavement in front of or behind the car. PRESERVE!
-          const footOnPavement = footY >= (keptBottomY - kept.bbox.height * 0.15) || footX < kept.bbox.x || footX > (kept.bbox.x + kept.bbox.width);
-          if (footOnPavement) {
-            // Real pedestrian on road - DO NOT SUPPRESS
-            continue;
-          }
-
-          // In-cabin passenger check:
-          // Candidate's footpoint is suspended high up inside the cabin area (between 15% and 75% of vehicle height),
-          // and candidate is largely contained inside the vehicle.
-          const inCabinZone = footY >= (kept.bbox.y + kept.bbox.height * 0.15) && footY <= (kept.bbox.y + kept.bbox.height * 0.75);
-          if (inCabinZone && containment >= 0.60) {
-            // In-cabin passenger reflection or driver through windshield
+        if (isSuspect && isKeptFourWheel) {
+          const reachesPavement = footY >= (keptBottomY - kept.bbox.height * 0.08) || footX < kept.bbox.x || footX > (kept.bbox.x + kept.bbox.width);
+          if (containment >= 0.60 && !reachesPavement) {
             shouldKeep = false;
             break;
           }
-        } else if (containment >= 0.70) {
-          // General duplicate containment (e.g. car box inside larger car box)
+        } else if (containment >= 0.85) {
           shouldKeep = false;
           break;
         }

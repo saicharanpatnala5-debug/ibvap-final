@@ -95,6 +95,9 @@ test.describe('IBVAP Step 1 - Stale Data Eviction & Schema Versioning', () => {
     await expect(loadDemoBtn).toBeVisible();
     await loadDemoBtn.click();
 
+    // Automatically accept user confirmation dialog on reset
+    page.on('dialog', (dialog) => dialog.accept());
+
     // Now click Reset
     const resetBtn = page.locator('#reset-platform-btn');
     await expect(resetBtn).toBeVisible();

@@ -349,6 +349,34 @@ export class AlertEngine {
     return Math.hypot(p.x - (v.x + t * (w.x - v.x)), p.y - (v.y + t * (w.y - v.y)));
   }
 
+  private extractCropFromSnapshot(
+    snapshotUrl: string | undefined,
+    bbox: { x: number; y: number; width: number; height: number }
+  ): string | undefined {
+    if (!snapshotUrl || typeof document === 'undefined') return undefined;
+    try {
+      const img = new Image();
+      img.src = snapshotUrl;
+      if (!img.complete || img.naturalWidth === 0) return undefined;
+      const canvas = document.createElement('canvas');
+      const padX = bbox.width * 0.08;
+      const padY = bbox.height * 0.08;
+      const x = Math.max(0, (bbox.x - padX) * img.naturalWidth);
+      const y = Math.max(0, (bbox.y - padY) * img.naturalHeight);
+      const w = Math.min(img.naturalWidth - x, (bbox.width + padX * 2) * img.naturalWidth);
+      const h = Math.min(img.naturalHeight - y, (bbox.height + padY * 2) * img.naturalHeight);
+
+      canvas.width = Math.max(48, Math.min(320, w));
+      canvas.height = Math.max(48, Math.min(320, h));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return undefined;
+      ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/jpeg', 0.82);
+    } catch {
+      return undefined;
+    }
+  }
+
   private extractEntityCrop(
     videoElement: HTMLVideoElement | null | undefined,
     bbox: { x: number; y: number; width: number; height: number }
@@ -495,8 +523,14 @@ export class AlertEngine {
     const rawScore = Math.round(additiveScore * (track.confidence / 100.0) * durationFactor);
     const riskScore = Math.min(100, Math.max(10, rawScore));
 
-    // Capture tight crop of object
-    const entityCropUrl = this.extractEntityCrop(videoElement, track.bbox);
+    // Authoritative entity crop: strictly prioritize the locked vehicle crop from source detection
+    const entityCropUrl =
+      track.anpr?.vehicleCropDataUrl ||
+      track.anpr?.cropDataUrl ||
+      (track as any).cropDataUrl ||
+      (track as any).vehicleCropDataUrl ||
+      (canvasSnapshotUrl ? this.extractCropFromSnapshot(canvasSnapshotUrl, track.bbox) : undefined) ||
+      this.extractEntityCrop(videoElement, track.bbox);
 
     // Source timestamp: video source elapsed time in milliseconds
     const sourceTimeMs = videoTime > 0 ? Math.round(videoTime * 1000) : Date.now();

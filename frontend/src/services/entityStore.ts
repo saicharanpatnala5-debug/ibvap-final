@@ -97,6 +97,16 @@ class EntityStore {
     return Array.from(this.states.values());
   }
 
+  public clearCamera(cameraId: string) {
+    this.states.delete(cameraId);
+    this.notify();
+  }
+
+  public clearAll() {
+    this.states.clear();
+    this.notify();
+  }
+
   public subscribe(cb: () => void): () => void {
     this.listeners.add(cb);
     return () => {

@@ -1015,6 +1015,8 @@ Ask me anything or pick a quick command to begin:`,
                 return (
                   <div
                     key={msg.id}
+                    id={msg.id}
+                    data-sender={msg.sender}
                     className={`flex items-start gap-3 ${isAi ? 'justify-start' : 'justify-end'}`}
                   >
                     {isAi && (

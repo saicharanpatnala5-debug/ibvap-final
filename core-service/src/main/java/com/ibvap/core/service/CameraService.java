@@ -1,7 +1,7 @@
 package com.ibvap.core.service;
 
 import com.ibvap.core.model.Camera;
-import com.ibvap.core.repository.CameraRepository;
+import com.ibvap.core.repository.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -13,6 +13,11 @@ import java.util.regex.Pattern;
 @Service
 public class CameraService {
     private final CameraRepository cameraRepository;
+    private final VirtualZoneRepository zoneRepository;
+    private final AlertIncidentRepository alertRepository;
+    private final IncidentRepository incidentRepository;
+    private final EventRepository eventRepository;
+    private final VehicleRecordRepository vehicleRepository;
     private final AuditService auditService;
     private final Map<String, Camera> fallbackCameras = new ConcurrentHashMap<>();
 
@@ -22,13 +27,28 @@ public class CameraService {
     );
 
     @Autowired(required = false)
-    public CameraService(CameraRepository cameraRepository, AuditService auditService) {
+    public CameraService(CameraRepository cameraRepository,
+                         VirtualZoneRepository zoneRepository,
+                         AlertIncidentRepository alertRepository,
+                         IncidentRepository incidentRepository,
+                         EventRepository eventRepository,
+                         VehicleRecordRepository vehicleRepository,
+                         AuditService auditService) {
         this.cameraRepository = cameraRepository;
+        this.zoneRepository = zoneRepository;
+        this.alertRepository = alertRepository;
+        this.incidentRepository = incidentRepository;
+        this.eventRepository = eventRepository;
+        this.vehicleRepository = vehicleRepository;
         this.auditService = auditService;
     }
 
+    public CameraService(CameraRepository cameraRepository, AuditService auditService) {
+        this(cameraRepository, null, null, null, null, null, auditService);
+    }
+
     public CameraService(AuditService auditService) {
-        this(null, auditService);
+        this(null, null, null, null, null, null, auditService);
     }
 
     public static String cleanCameraName(String rawName, int index) {
@@ -118,6 +138,33 @@ public class CameraService {
     public boolean deleteCamera(String id) {
         Optional<Camera> existing = getById(id);
         if (existing.isPresent()) {
+            // Prevent orphaned records: cascade delete associated camera entities
+            if (zoneRepository != null) {
+                try {
+                    zoneRepository.deleteAll(zoneRepository.findByCameraId(id));
+                } catch (Exception ignored) {}
+            }
+            if (alertRepository != null) {
+                try {
+                    alertRepository.deleteAll(alertRepository.findByCameraId(id));
+                } catch (Exception ignored) {}
+            }
+            if (incidentRepository != null) {
+                try {
+                    incidentRepository.deleteAll(incidentRepository.findByCameraIdOrderByStartedAtDesc(id));
+                } catch (Exception ignored) {}
+            }
+            if (eventRepository != null) {
+                try {
+                    eventRepository.deleteAll(eventRepository.findByCameraIdOrderByTimestampDesc(id));
+                } catch (Exception ignored) {}
+            }
+            if (vehicleRepository != null) {
+                try {
+                    vehicleRepository.deleteAll(vehicleRepository.findByCameraId(id));
+                } catch (Exception ignored) {}
+            }
+
             if (cameraRepository != null) {
                 try {
                     cameraRepository.deleteById(id);

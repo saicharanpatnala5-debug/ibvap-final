@@ -240,6 +240,8 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   >(new Map());
   const targetTracksRef = useRef<TrackedObject[]>([]);
   const lastUiUpdateRef = useRef<number>(0);
+  const lastPreAnalyzedAlertCheckRef = useRef<number>(0);
+  const lastEntityStoreSyncRef = useRef<number>(0);
 
   // Hidden debug mode (?debug=1 in URL parameter, off by default)
   const [isDebugMode] = useState<boolean>(() => {
@@ -290,9 +292,42 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
     setIsAnalyzingVideo(true);
     setAnalysisProgress(0);
     try {
-      await videoAnalysisService.analyzeVideo(camera.id, videoRef.current, (pct) => {
-        setAnalysisProgress(pct);
-      });
+      const res = await videoAnalysisService.analyzeVideo(
+        camera.id,
+        camera.fileName || camera.sourceUrl || videoRef.current,
+        (pct) => {
+          setAnalysisProgress(pct);
+        },
+        (plateInfo) => {
+          if (onPlateDetected) {
+            onPlateDetected({
+              plate: plateInfo.plateText || plateInfo.plate || plateInfo.plateNumber,
+              confidence: plateInfo.confidence,
+              cropUrl: plateInfo.cropUrl,
+              vehicleThumbnailUrl: plateInfo.vehicleThumbnailUrl || plateInfo.vehicleCropUrl,
+              vehicleClass: plateInfo.vehicleClass || plateInfo.objectClass,
+              trackId: plateInfo.trackId,
+              timestamp: plateInfo.timestamp || plateInfo.videoTime,
+              validationStatus: plateInfo.validationStatus,
+            });
+          }
+        },
+        camera.fileName
+      );
+      if (res?.discoveredPlates && onPlateDetected) {
+        for (const dp of res.discoveredPlates) {
+          onPlateDetected({
+            plate: dp.plateText || dp.plate || dp.plateNumber,
+            confidence: dp.confidence,
+            cropUrl: dp.cropUrl,
+            vehicleThumbnailUrl: dp.vehicleThumbnailUrl || dp.vehicleCropUrl,
+            vehicleClass: dp.vehicleClass || dp.objectClass,
+            trackId: dp.trackId,
+            timestamp: dp.timestamp || dp.videoTime,
+            validationStatus: dp.validationStatus,
+          });
+        }
+      }
       setIsPreAnalyzed(true);
     } catch (err) {
       console.error('Failed to pre-analyze video:', err);
@@ -304,20 +339,58 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   // Auto-activate cached pre-analysis for seamless playback if available
   useEffect(() => {
     let isSubscribed = true;
-    if (camera.sourceType === 'file' && camera.sourceUrl && !isPreAnalyzed) {
+    if (camera.sourceType === 'file' && (camera.sourceUrl || camera.fileName) && !isPreAnalyzed) {
       videoAnalysisService
-        .analyzeVideo(camera.id, camera.sourceUrl)
+        .analyzeVideo(
+          camera.id,
+          camera.fileName || camera.sourceUrl,
+          undefined,
+          (plateInfo) => {
+            if (isSubscribed && onPlateDetected) {
+              onPlateDetected({
+                plate: plateInfo.plateText || plateInfo.plate || plateInfo.plateNumber,
+                confidence: plateInfo.confidence,
+                cropUrl: plateInfo.cropUrl,
+                vehicleThumbnailUrl: plateInfo.vehicleThumbnailUrl || plateInfo.vehicleCropUrl,
+                vehicleClass: plateInfo.vehicleClass || plateInfo.objectClass,
+                trackId: plateInfo.trackId,
+                timestamp: plateInfo.timestamp || plateInfo.videoTime,
+                validationStatus: plateInfo.validationStatus,
+              });
+            }
+          },
+          camera.fileName
+        )
         .then((res) => {
           if (isSubscribed && res && res.isComplete) {
+            if (res.discoveredPlates && onPlateDetected) {
+              for (const dp of res.discoveredPlates) {
+                onPlateDetected({
+                  plate: dp.plateText || dp.plate || dp.plateNumber,
+                  confidence: dp.confidence,
+                  cropUrl: dp.cropUrl,
+                  vehicleThumbnailUrl: dp.vehicleThumbnailUrl || dp.vehicleCropUrl,
+                  vehicleClass: dp.vehicleClass || dp.objectClass,
+                  trackId: dp.trackId,
+                  timestamp: dp.timestamp || dp.videoTime,
+                  validationStatus: dp.validationStatus,
+                });
+              }
+            }
             setIsPreAnalyzed(true);
+            setIsAnalyzingVideo(false);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (isSubscribed) {
+            setIsAnalyzingVideo(false);
+          }
+        });
     }
     return () => {
       isSubscribed = false;
     };
-  }, [camera.id, camera.sourceUrl, camera.sourceType]);
+  }, [camera.id, camera.sourceUrl, camera.fileName, camera.sourceType, onPlateDetected]);
 
   const lastRenderTimeRef = useRef<number>(performance.now());
   const renderFpsRef = useRef<number>(60);
@@ -457,13 +530,31 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       buf.push({ dataUrl: currentJpeg, time: curTime });
       if (buf.length > 20) buf.shift();
 
+      let cumulativeUnique = trackerRef.current.getCumulativeUniqueTracks();
+      const cached = videoAnalysisService.getCachedAnalysis(camera.id);
+      if (cached && cached.frames && cached.frames.length > 0) {
+        const uniqueMap = new Map<number | string, TrackedObject>();
+        for (const f of cached.frames) {
+          for (const obj of f.objects || []) {
+            if (!uniqueMap.has(obj.id)) {
+              uniqueMap.set(obj.id, obj);
+            }
+          }
+        }
+        cumulativeUnique = Array.from(uniqueMap.values());
+      }
+
+      const activeTracks = (targetTracksRef.current && targetTracksRef.current.length > 0)
+        ? targetTracksRef.current
+        : videoAnalysisService.getDetectionsAtTime(camera.id, curTime);
+
       return {
         dataUrl: currentJpeg,
         motionDataUrl: motionJpeg,
         width: targetW,
         height: targetH,
-        trackedObjects: targetTracksRef.current,
-        clipTotalEntities: trackerRef.current.getCumulativeUniqueTracks(),
+        trackedObjects: activeTracks,
+        clipTotalEntities: cumulativeUnique,
         isNightMode,
         currentTime: curTime,
       };
@@ -545,6 +636,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
     updateLatestReadPlate(null);
     videoRef.current.pause();
     setIsPlaying(false);
+    displayTracksRef.current.clear();
     const step = 1 / 30;
     const newTime = forward
       ? Math.min(duration, videoRef.current.currentTime + step)
@@ -575,6 +667,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
         trackerRef.current.reset();
         motionTrackerRef.current.reset();
         targetTracksRef.current = [];
+        displayTracksRef.current.clear();
         trackPlateVotesRef.current = {};
         updateLatestReadPlate(null);
       }
@@ -592,6 +685,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       trackerRef.current.reset();
       motionTrackerRef.current.reset();
       targetTracksRef.current = [];
+      displayTracksRef.current.clear();
       trackPlateVotesRef.current = {};
       setCurrentTime(time);
     }
@@ -741,10 +835,10 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
         const lastAttempt = trackLastAnprTimeRef.current[track.id] || 0;
         const currentBboxArea = (track.bbox?.width || 0) * (track.bbox?.height || 0);
         const prevBboxArea = trackLastBboxAreaRef.current[track.id] || 0;
-        const hasSubstantialGrowth = prevBboxArea > 0 && currentBboxArea >= prevBboxArea * 1.20;
-        const isSignificantCloseUp = currentBboxArea >= 0.02 && prevBboxArea < 0.02;
+        const hasSubstantialGrowth = prevBboxArea > 0 && currentBboxArea >= prevBboxArea * 1.15;
+        const isSignificantCloseUp = currentBboxArea >= 0.015;
         const timeSinceLastAttempt = nowMs - lastAttempt;
-        const canAttemptAnpr = !hasConfirmedValidPlate && !isAlreadyInFlight && !isGlobalLimitReached && (timeSinceLastAttempt > 1200 || ((hasSubstantialGrowth || isSignificantCloseUp) && timeSinceLastAttempt > 350));
+        const canAttemptAnpr = !hasConfirmedValidPlate && !isAlreadyInFlight && !isGlobalLimitReached && (timeSinceLastAttempt > 350 || ((hasSubstantialGrowth || isSignificantCloseUp) && timeSinceLastAttempt > 200));
 
         if (isVehicle && canAttemptAnpr) {
           trackLastAnprTimeRef.current[track.id] = nowMs;
@@ -754,30 +848,33 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
             .then((anprResult) => {
               inFlightAnprTracksRef.current.delete(track.id);
               track.anpr = anprResult;
+              (track as any).cropDataUrl = anprResult.vehicleCropDataUrl || anprResult.cropDataUrl;
               const bestCrop = anprResult.plateCropDataUrl || anprResult.cropDataUrl;
               const vehThumbnail = anprResult.vehicleCropDataUrl || anprResult.cropDataUrl;
-              const bestGuess = anprResult.plateText || (anprResult.formatType === 'distance_gated' ? 'Plate not legible at this distance' : 'Plate not detected / obscured');
-
               const cleanText = (anprResult.plateText || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-              const isStandardLength = cleanText.length >= 8 && cleanText.length <= 11;
-              const isHighConfidence = anprResult.confidence >= 75;
-              const isValidCandidate = Boolean(anprResult.isValidFormat && isStandardLength && isHighConfidence);
 
-              if (isValidCandidate) {
-                // Multi-frame agreement voting: require at least 2 consistent observations on this track
+              // Filter out microscopic junk (<6 chars or <50% confidence)
+              if (cleanText.length >= 6 && anprResult.confidence >= 50) {
+                const isStandardLength = cleanText.length >= 8 && cleanText.length <= 11;
+                const isHighConfidence = anprResult.confidence >= 75;
+                const isValidCandidate = Boolean(anprResult.isValidFormat && isStandardLength && isHighConfidence);
+
+                // Multi-frame voting: single high-confidence observation (>=75%) is emitted immediately; borderline candidates require 2 votes
                 const votes = trackPlateVotesRef.current[track.id] || {};
                 votes[cleanText] = (votes[cleanText] || 0) + 1;
                 trackPlateVotesRef.current[track.id] = votes;
 
-                if (votes[cleanText] >= 2) {
+                const shouldEmit = isValidCandidate ? (isHighConfidence || votes[cleanText] >= 2) : (votes[cleanText] >= 1);
+
+                if (shouldEmit) {
                   updateLatestReadPlate({
                     plate: anprResult.plateText,
                     confidence: anprResult.confidence,
                     cropUrl: bestCrop,
                     timestamp: Date.now(),
-                    isValidFormat: true,
+                    isValidFormat: isValidCandidate,
                     formatType: anprResult.formatType,
-                    validationStatus: anprResult.validationStatus,
+                    validationStatus: isValidCandidate ? 'Valid format' : 'Low confidence - needs review',
                   });
                   if (onPlateDetected) {
                     onPlateDetected({
@@ -791,7 +888,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                       trackId: track.id,
                       objectClass: track.class,
                       formatType: anprResult.formatType,
-                      validationStatus: anprResult.validationStatus,
+                      validationStatus: isValidCandidate ? 'Valid format' : 'Low confidence - needs review',
                       charConfidences: anprResult.charConfidences,
                       scaleUsed: anprResult.scaleUsed,
                       attempts: anprResult.attempts || 1,
@@ -816,7 +913,6 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                   }
                 }
               }
-              // If not valid candidate or unconfirmed attempt, remains strictly inside track attempts
             })
             .catch(() => {
               inFlightAnprTracksRef.current.delete(track.id);
@@ -1013,6 +1109,85 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
           if (isPreAnalyzed && video.readyState >= 2) {
             const cachedTracks = videoAnalysisService.getDetectionsAtTime(camera.id, video.currentTime);
             targetTracksRef.current = cachedTracks;
+            for (const trk of cachedTracks) {
+              if (trk.anpr && trk.anpr.plateText && !autoOpenedPlatesRef.current.has(trk.anpr.plateText)) {
+                autoOpenedPlatesRef.current.add(trk.anpr.plateText);
+                if (onPlateDetected) {
+                  onPlateDetected({
+                    plate: trk.anpr.plateText,
+                    confidence: trk.anpr.confidence,
+                    cropUrl: trk.anpr.plateCropDataUrl || trk.anpr.cropDataUrl,
+                    vehicleThumbnailUrl: trk.anpr.vehicleCropDataUrl || trk.anpr.cropDataUrl,
+                    cameraId: camera.id,
+                    cameraName: camera.name,
+                    videoTime: video.currentTime,
+                    trackId: trk.id,
+                    objectClass: trk.class,
+                    formatType: trk.anpr.formatType,
+                    validationStatus: trk.anpr.validationStatus,
+                    charConfidences: trk.anpr.charConfidences,
+                    scaleUsed: trk.anpr.scaleUsed,
+                    stateCode: trk.anpr.stateCode,
+                    stateName: trk.anpr.stateName,
+                    rtoCode: trk.anpr.rtoCode,
+                    rtoOffice: trk.anpr.rtoOffice,
+                    vehicleClass: trk.anpr.vehicleClass || trk.class,
+                  });
+                }
+              }
+            }
+
+            // Sync authoritative completed-analysis counts to entityStore
+            if (nowPerf - lastEntityStoreSyncRef.current > 250) {
+              lastEntityStoreSyncRef.current = nowPerf;
+              const cached = videoAnalysisService.getCachedAnalysis(camera.id);
+              if (cached && cached.frames) {
+                const uniqueMap = new Map<number | string, TrackedObject>();
+                for (const f of cached.frames) {
+                  for (const obj of f.objects || []) {
+                    if (!uniqueMap.has(obj.id)) {
+                      uniqueMap.set(obj.id, obj);
+                    }
+                  }
+                }
+                entityStore.setCameraState(
+                  camera.id,
+                  camera.name,
+                  video.currentTime,
+                  cachedTracks,
+                  Array.from(uniqueMap.values())
+                );
+              }
+            }
+
+            // Evaluate explicit VMS alerts in pre-analyzed playback mode
+            if (nowPerf - lastPreAnalyzedAlertCheckRef.current > 300) {
+              lastPreAnalyzedAlertCheckRef.current = nowPerf;
+              if (cachedTracks.length > 0) {
+                if (!offscreenSnapRef.current) {
+                  offscreenSnapRef.current = document.createElement('canvas');
+                  offscreenSnapRef.current.width = 480;
+                  offscreenSnapRef.current.height = 270;
+                }
+                const snapCanvas = offscreenSnapRef.current;
+                const sCtx = snapCanvas.getContext('2d');
+                if (sCtx) {
+                  sCtx.drawImage(video, 0, 0, snapCanvas.width, snapCanvas.height);
+                }
+                const snapshotUrl = snapCanvas.toDataURL('image/jpeg', 0.82);
+                const evAlerts = alertEngineRef.current.evaluate({
+                  camera,
+                  tracks: cachedTracks,
+                  videoTime: video.currentTime,
+                  isNightMode,
+                  canvasSnapshotUrl: snapshotUrl,
+                  videoElement: video,
+                });
+                for (const alert of evAlerts) {
+                  onAlertGenerated(alert);
+                }
+              }
+            }
           } else if (nowPerf - lastMotionCheckRef.current > 32) {
             lastMotionCheckRef.current = nowPerf;
             if (!video.paused && video.readyState >= 2 && !isWsConnected) {
@@ -1123,6 +1298,12 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                 alpha: 0.1,
               };
               displayMap.set(tgt.id, disp);
+            } else {
+              // Position jump guard: if the track jumped by > 25% of the frame, snap immediately
+              const jumpDist = Math.hypot(tgt.bbox.x - disp.bbox.x, tgt.bbox.y - disp.bbox.y);
+              if (jumpDist > 0.25) {
+                disp.bbox = { ...tgt.bbox };
+              }
             }
             disp.bbox.x += (tgt.bbox.x - disp.bbox.x) * lerpFactor;
             disp.bbox.y += (tgt.bbox.y - disp.bbox.y) * lerpFactor;
@@ -1778,6 +1959,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
         <video
           ref={videoRef}
           src={camera.sourceUrl}
+          data-filename={camera.fileName}
           playsInline
           muted={isMuted}
           loop
