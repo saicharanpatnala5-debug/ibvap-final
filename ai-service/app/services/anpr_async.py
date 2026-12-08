@@ -148,16 +148,40 @@ class AsyncANPRWorker:
                 "avg_latency_ms": avg_lat,
             }
 
+    def record_ocr_result(
+        self,
+        result: Optional[ANPRResult],
+        latency_ms: float = 0.0,
+        vehicle_increment: int = 0,
+    ):
+        """Updates shared ANPR telemetry counters for async, sync, or direct crop OCR calls."""
+        with self._lock:
+            if vehicle_increment > 0:
+                self.telemetry["total_vehicles_detected"] += int(vehicle_increment)
+            self.telemetry["total_latency_ms"] += max(0.0, float(latency_ms))
+            self.telemetry["ocr_tasks_completed"] += 1
+            if result is None:
+                return
+            if getattr(result, "plateCropDataUrl", None):
+                self.telemetry["total_plates_detected"] += 1
+            if getattr(result, "isReadable", False) and getattr(result, "plateText", ""):
+                if getattr(result, "isValidFormat", False):
+                    self.telemetry["ocr_recognized_count"] += 1
+                else:
+                    self.telemetry["needs_review_count"] += 1
+            elif not getattr(result, "isDistanceGated", False):
+                self.telemetry["unreadable_plates_count"] += 1
+
     def _ocr_task(self, track_id: int, vehicle_crop: np.ndarray, sharpness: float, timestamp: float):
         try:
-            t0 = time.time()
+            t0 = time.perf_counter()
             engine = FastALPREngine.get_instance()
             result = engine.process_vehicle_crop(
                 vehicle_crop,
                 min_veh_w=self.min_veh_width,
                 min_veh_h=self.min_veh_height,
             )
-            dur_ms = (time.time() - t0) * 1000.0
+            dur_ms = (time.perf_counter() - t0) * 1000.0
 
             confirmed = self.plate_voter.add_reading(
                 track_id=track_id,
@@ -167,18 +191,7 @@ class AsyncANPRWorker:
                 sharpness=sharpness,
             )
 
-            with self._lock:
-                self.telemetry["total_latency_ms"] += dur_ms
-                self.telemetry["ocr_tasks_completed"] += 1
-                if result.plateCropDataUrl:
-                    self.telemetry["total_plates_detected"] += 1
-                if result.isReadable and result.plateText:
-                    if result.isValidFormat:
-                        self.telemetry["ocr_recognized_count"] += 1
-                    else:
-                        self.telemetry["needs_review_count"] += 1
-                elif not result.isDistanceGated:
-                    self.telemetry["unreadable_plates_count"] += 1
+            self.record_ocr_result(result, dur_ms)
 
             if confirmed and self.on_confirmed_callback:
                 self.on_confirmed_callback(track_id, confirmed)

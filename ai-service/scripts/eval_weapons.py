@@ -281,9 +281,37 @@ def main():
     print("IBVAP WEAPON DETECTION EVALUATION & EMPIRICAL BENCHMARK (BETA)")
     print("=" * 75)
 
-    # 1. Initialize detector (runs stub mode if weights are not placed yet)
+    # 1. Initialize detector honestly (never invent metrics when model weights are missing)
     detector = WeaponDetector()
-    detector.enabled = True
+    weights_present = bool(detector.is_loaded)
+    if not weights_present:
+        print(f"\n[NOTICE] {detector.status_label} (expected weights at {WEAPON_MODEL_PATH}).")
+        report = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "feature_flag": "WEAPON_DETECTION",
+            "default_state": "OFF",
+            "status": "UNAVAILABLE — MODEL WEIGHTS NOT CONFIGURED",
+            "model_path": str(WEAPON_MODEL_PATH),
+            "weights_present": False,
+            "consecutive_frame_gate": WEAPON_MIN_CONSECUTIVE_FRAMES,
+            "conf_threshold": WEAPON_CONF_THRESHOLD,
+            "min_pixel_size_gate": WEAPON_MIN_PIXEL_SIZE,
+            "per_class_metrics": None,
+            "resolution_limits": None,
+            "normal_surveillance_evaluation": None,
+            "hard_negatives_evaluation": None,
+            "limitations": [
+                "Weapon detection model weights (models/weapons.pt or models/weapons.onnx) are not bundled in this repository.",
+                "Metrics cannot be measured without a trained weight file; empirical scores will not be fabricated.",
+            ],
+        }
+        output_json = PROJECT_ROOT / "samples" / "weapon_eval_results.json"
+        with open(output_json, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+        print(f"Honest blocked status written to {output_json}.")
+        return
+
+    detector.set_enabled(True)
 
     # 2. Generate gitignored synthetic demo clip for verification
     demo_clip_path = PROJECT_ROOT / "samples" / "dataset_test_footage_weapons.mp4"

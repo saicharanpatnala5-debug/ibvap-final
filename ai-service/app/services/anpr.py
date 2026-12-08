@@ -1,4 +1,5 @@
 import base64
+import difflib
 import re
 import cv2
 import numpy as np
@@ -141,6 +142,54 @@ LETTER_TO_DIGIT = {
 AWIROS_SERVICE_URL = os.environ.get("AWIROS_SERVICE_URL", "http://127.0.0.1:8001")
 
 
+def is_non_plate_placeholder(plate_text: str) -> bool:
+    """
+    Structurally identifies synthetic placeholders, zero-digit / single-digit OCR
+    noise, and UNREADABLE variants without maintaining an ad-hoc clip blacklist.
+    """
+    clean = re.sub(r"[^A-Z0-9]", "", (plate_text or "").upper()).strip()
+    if not clean or len(clean) < 4:
+        return True
+    if len(set(clean)) <= 2:
+        return True
+    digit_count = sum(1 for c in clean if c.isdigit())
+    # Every valid Indian registration format carries at least two digits (RTO / year + serial digits).
+    # Zero- or single-digit tokens like UNREADBE / UNRADEBE / NREAULE are always non-plate noise.
+    if digit_count < 2:
+        return True
+    if (
+        re.search(r"(UNR[EA]|NREA|READABL)", clean)
+        or difflib.SequenceMatcher(None, clean, "UNREADABLE").ratio() >= 0.58
+    ):
+        return True
+    return False
+
+
+def is_incomplete_plate_fragment(
+    plate_text: str, valid_info: Optional[Dict[str, Any]] = None
+) -> bool:
+    """
+    Identifies truncated or malformed plate candidates that must remain in Needs Review
+    rather than being confirmed (e.g., missing trailing registration digits like 'KA01MV',
+    or clipped 1-2 digit tails like 'KA01MW4' / 'TN55C54' / 'HR51AZ39' / 'KA01MV66').
+    """
+    clean = re.sub(r"[^A-Z0-9]", "", (plate_text or "").upper()).strip()
+    if not clean or is_non_plate_placeholder(clean) or len(clean) < 6:
+        return False
+    if valid_info is None:
+        valid_info = PlateValidator.validate_indian_registration(clean)
+    if not valid_info.get("is_valid"):
+        return True
+    fmt = valid_info.get("format_type")
+    if fmt == "standard":
+        m = STANDARD_PLATE_REGEX.match(clean)
+        # Standard plates with fewer than 3 trailing digits (1-2 digits) are frequently cropped tails
+        # and must require operator review before confirmation.
+        if not m or len(m.group(4)) < 3:
+            return True
+    return False
+
+
 def determine_recognition_state(
     plate_text: str,
     confidence: float,
@@ -154,30 +203,30 @@ def determine_recognition_state(
     States:
     - DETECTED: Plate localized, OCR not completed.
     - OCR_PENDING: In background processing queue.
-    - CONFIRMED: Valid statutory format, confidence >= 80.0%, min char conf >= 50.0%, and (vote_count >= 2 or confidence >= 95.0%).
-    - TENTATIVE: Valid statutory format, confidence >= 75.0%, but single frame observation (vote_count == 1).
-    - NEEDS_REVIEW: Low confidence (< 80.0%), near matches (e.g. KA51ABK51 at 67.2%), char conf < 50%, or syntax invalid.
-    - UNREADABLE: Obscured, distance gated, confidence < 40%, or < 4 characters.
+    - CONFIRMED: Valid statutory 3-4 digit/BH/diplomatic/military format, confidence >= 80.0%,
+      min char conf >= 50.0%, and (vote_count >= 2 or confidence >= 95.0%).
+    - TENTATIVE: Valid full statutory format, confidence >= 80.0%, single frame observation.
+    - NEEDS_REVIEW: Low confidence (< 80.0%), char conf < 50%, syntax invalid >=6 chars with digits,
+      or truncated/incomplete fragments (0-2 trailing digits).
+    - UNREADABLE: Obscured, distance gated, confidence < 40%, < 6 chars, < 2 digits, or placeholder noise.
     """
-    clean = (plate_text or "").upper().replace(" ", "").strip()
+    clean = re.sub(r"[^A-Z0-9]", "", (plate_text or "").upper()).strip()
     if is_distance_gated:
         return "UNREADABLE", "Plate not legible at this distance"
-    if not clean or len(clean) < 4 or confidence < 40.0 or "UNREADABLE" in clean:
-        return "UNREADABLE", "Unreadable"
+    if is_non_plate_placeholder(clean) or len(clean) < 6 or confidence < 40.0:
+        return "UNREADABLE", "Plate unreadable"
+
+    valid_info = PlateValidator.validate_indian_registration(clean)
+    effective_valid = bool(is_valid_format and valid_info.get("is_valid", False))
+    incomplete = is_incomplete_plate_fragment(clean, valid_info)
 
     min_char = min(char_confs) if (char_confs and len(char_confs) > 0) else confidence
 
-    # Strict rule: A plate can ONLY be CONFIRMED if:
-    # 1. Overall OCR confidence >= 80.0%
-    # 2. Minimum 2 agreeing independent observations (or high-confidence single frame >= 95.0%)
-    # 3. Per-character confidence passes threshold (>= 50%)
-    # 4. Format is syntactically valid under MoRTH rules (1-4 digits permitted)
-    if is_valid_format and confidence >= 80.0 and min_char >= 50.0:
+    if effective_valid and not incomplete and confidence >= 80.0 and min_char >= 50.0:
         if vote_count >= 2 or confidence >= 95.0:
             return "CONFIRMED", "Confirmed"
         return "TENTATIVE", "Tentative"
 
-    # Any near-match, low-confidence reading (< 80%), or conflicting reading MUST be NEEDS_REVIEW
     return "NEEDS_REVIEW", "Needs Review"
 
 
@@ -252,7 +301,7 @@ class PlateValidator:
             "is_dual_row": False,
         }
 
-        if not clean or len(clean) < 8 or len(clean) > 13:
+        if not clean or len(clean) < 6 or len(clean) > 13 or is_non_plate_placeholder(clean):
             res["validation_status"] = "Unreadable"
             return res
 
@@ -277,6 +326,9 @@ class PlateValidator:
         std_match = STANDARD_PLATE_REGEX.match(clean)
         if std_match:
             state_code, rto_digits, series_chars, num_digits = std_match.groups()
+            if rto_digits.isdigit() and int(rto_digits) == 0:
+                res["validation_status"] = "Unreadable / invalid format"
+                return res
             if state_code in VALID_STATE_CODES:
                 state_info = INDIAN_STATES_MAP.get(state_code, ("Indian State", "RTO"))
                 state_name = state_info[0]
@@ -328,66 +380,92 @@ class PlateValidator:
             res["plate_number"] = clean
             return res
 
-        # If length is reasonable (4+ chars) but statutory format not satisfied:
-        res["validation_status"] = "Invalid format - needs review"
+        # Reject random invalid tokens < 8 chars (e.g. KA42225) as Unreadable
+        res["validation_status"] = "Unreadable" if len(clean) < 8 else "Invalid format - needs review"
         return res
 
     @staticmethod
     def position_aware_correction(candidate: str) -> str:
         """
         Conservative disambiguation for known optical confusions only when unambiguous.
-        Never mutates characters to invent false registration numbers.
+        Supports 3-digit and 4-digit CMVR plates plus Bharat (BH) without corrupting valid series letters.
         """
-        text = candidate.strip().upper()
-        if len(text) < 8 or len(text) > 11:
+        text = re.sub(r"[^A-Z0-9]", "", (candidate or "").upper()).strip()
+        if len(text) < 7 or len(text) > 11:
             return text
 
         chars = list(text)
+        n = len(chars)
 
         # Check Bharat series candidate: e.g. 22BH1234AA
-        if len(chars) >= 9 and "".join(chars[2:4]) in ["BH", "8H", "BI", "B1", "0H"]:
-            chars[0] = LETTER_TO_DIGIT.get(chars[0], chars[0])
-            chars[1] = LETTER_TO_DIGIT.get(chars[1], chars[1])
-            chars[2] = 'B'
-            chars[3] = 'H'
-            for i in range(4, min(8, len(chars))):
-                chars[i] = LETTER_TO_DIGIT.get(chars[i], chars[i])
-            for i in range(8, len(chars)):
-                chars[i] = DIGIT_TO_LETTER.get(chars[i], chars[i])
-            corrected = "".join(chars)
+        if n >= 9 and "".join(chars[2:4]) in ["BH", "8H", "BI", "B1", "0H"]:
+            bh = list(chars)
+            bh[0] = LETTER_TO_DIGIT.get(bh[0], bh[0])
+            bh[1] = LETTER_TO_DIGIT.get(bh[1], bh[1])
+            bh[2] = 'B'
+            bh[3] = 'H'
+            for i in range(4, min(8, n)):
+                bh[i] = LETTER_TO_DIGIT.get(bh[i], bh[i])
+            for i in range(8, n):
+                bh[i] = DIGIT_TO_LETTER.get(bh[i], bh[i])
+            corrected = "".join(bh)
             if BHARAT_SERIES_REGEX.match(corrected):
                 return corrected
 
+        # Preserve already-valid 3-4 digit registrations and clean 1-2 series clipped fragments (e.g. HR51AZ39) untouched
+        std_existing = STANDARD_PLATE_REGEX.match(text)
+        if std_existing and std_existing.group(1) in VALID_STATE_CODES:
+            if len(std_existing.group(4)) >= 3 or len(std_existing.group(3)) <= 2:
+                return text
+
         # Standard Series Prefix: Pos 0 and 1 must be letters
-        # Optical confusion: '0' before 'L' is 'D' (Delhi 'DL' code)
-        if chars[0] == '0' and (chars[1] == 'L' or chars[1] == '1' or chars[1] == 'I'):
-            chars[0] = 'D'
-            chars[1] = 'L'
+        base_chars = list(chars)
+        if base_chars[0] == '0' and base_chars[1] in ('L', '1', 'I'):
+            base_chars[0] = 'D'
+            base_chars[1] = 'L'
         else:
-            chars[0] = DIGIT_TO_LETTER.get(chars[0], chars[0])
-            chars[1] = DIGIT_TO_LETTER.get(chars[1], chars[1])
+            base_chars[0] = DIGIT_TO_LETTER.get(base_chars[0], base_chars[0])
+            base_chars[1] = DIGIT_TO_LETTER.get(base_chars[1], base_chars[1])
 
-        # Last 4 characters must be digits
-        n = len(chars)
+        best_candidate = None
+        best_score = -10**9
+
+        for tail_len in (4, 3):
+            if n - 2 - tail_len < 2:
+                continue
+            middle_len = n - 2 - tail_len
+            splits: List[Tuple[int, int]] = []
+            for rto_len in (2, 1):
+                ser_len = middle_len - rto_len
+                if 1 <= ser_len <= 3:
+                    splits.append((rto_len, ser_len))
+
+            for rto_len, ser_len in splits:
+                cand = list(base_chars)
+                for i in range(2, 2 + rto_len):
+                    cand[i] = LETTER_TO_DIGIT.get(cand[i], cand[i])
+                for i in range(2 + rto_len, 2 + rto_len + ser_len):
+                    cand[i] = DIGIT_TO_LETTER.get(cand[i], cand[i])
+                for i in range(n - tail_len, n):
+                    cand[i] = LETTER_TO_DIGIT.get(cand[i], cand[i])
+
+                cand_str = "".join(cand)
+                m = STANDARD_PLATE_REGEX.match(cand_str)
+                if m and m.group(1) in VALID_STATE_CODES:
+                    edits = sum(1 for a, b in zip(text, cand_str) if a != b)
+                    score = -edits * 100 + (tail_len == 4) * 10 + (rto_len == 2) * 2
+                    if score > best_score:
+                        best_score = score
+                        best_candidate = cand_str
+
+        if best_candidate is not None:
+            return best_candidate
+
+        # Fallback conservative prefix + 4-digit tail fix when unrecognized
+        fallback = list(base_chars)
         for i in range(max(2, n - 4), n):
-            chars[i] = LETTER_TO_DIGIT.get(chars[i], chars[i])
-
-        if n == 10:
-            chars[2] = LETTER_TO_DIGIT.get(chars[2], chars[2])
-            chars[3] = LETTER_TO_DIGIT.get(chars[3], chars[3])
-            chars[4] = DIGIT_TO_LETTER.get(chars[4], chars[4])
-            chars[5] = DIGIT_TO_LETTER.get(chars[5], chars[5])
-        elif n == 9:
-            chars[2] = LETTER_TO_DIGIT.get(chars[2], chars[2])
-            chars[4] = DIGIT_TO_LETTER.get(chars[4], chars[4])
-        elif n == 11:
-            chars[2] = LETTER_TO_DIGIT.get(chars[2], chars[2])
-            chars[3] = LETTER_TO_DIGIT.get(chars[3], chars[3])
-            chars[4] = DIGIT_TO_LETTER.get(chars[4], chars[4])
-            chars[5] = DIGIT_TO_LETTER.get(chars[5], chars[5])
-            chars[6] = DIGIT_TO_LETTER.get(chars[6], chars[6])
-
-        return "".join(chars)
+            fallback[i] = LETTER_TO_DIGIT.get(fallback[i], fallback[i])
+        return "".join(fallback)
 
     @staticmethod
     def validate(cleaned: str) -> tuple[bool, str, str]:
@@ -458,9 +536,13 @@ def locate_plate_contour_fallback(vehicle_crop_bgr: np.ndarray) -> np.ndarray:
 
 
 def deskew_plate(gray_crop: np.ndarray) -> np.ndarray:
-    """Deskew plate image if rotation angle is between -25 and +25 degrees."""
+    """Deskew plate image if rotation angle is between -25 and +25 degrees (polarity-aware)."""
     try:
-        coords = np.column_stack(np.where(gray_crop < 128))
+        _, binary = cv2.threshold(gray_crop, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        # Invert if background dominates foreground (handles white-on-green EV / black plates)
+        if np.count_nonzero(binary) > (binary.size * 0.55):
+            binary = cv2.bitwise_not(binary)
+        coords = np.column_stack(np.where(binary > 0))
         if len(coords) < 50:
             return gray_crop
         angle = cv2.minAreaRect(coords)[-1]
@@ -567,6 +649,7 @@ class FastALPREngine:
         self._alpr = None
         self._rapid_ocr = None
         self.voting_tracker = PlateVotingTracker(required_votes=2)
+        self._ocr_crop_cache: Dict[int, Tuple[ANPRResult, int]] = {}
         self._load_models()
 
     def _load_models(self):
@@ -607,7 +690,7 @@ class FastALPREngine:
                 validationStatus="No crop available",
                 isDistanceGated=False,
                 processedAt=now_ms,
-                ocrModel="Awiros ANPR-OCR",
+                ocrModel="None (Distance Gated)",
                 vehicleClass=vehicle_class,
             )
 
@@ -650,8 +733,8 @@ class FastALPREngine:
                 b_type = "Compact SUV / MPV"
                 v_char = "High-clearance passenger utility vehicle"
 
-        # Microscopic fragment check (<30x15 px)
-        if vw < 30 or vh < 15:
+        # Microscopic / distance gating check (<min_veh_w or <min_veh_h)
+        if vw < min_veh_w or vh < min_veh_h:
             return ANPRResult(
                 plateText="",
                 confidence=0.0,
@@ -663,7 +746,7 @@ class FastALPREngine:
                 vehicleCropDataUrl=veh_crop_b64,
                 cropDataUrl=veh_crop_b64,
                 processedAt=now_ms,
-                ocrModel="Awiros ANPR-OCR",
+                ocrModel="None (Distance Gated)",
                 vehicleClass=vehicle_class,
                 vehicleColor=veh_color,
                 vehicleColorHex=veh_color_hex,
@@ -671,6 +754,17 @@ class FastALPREngine:
                 bodyType=b_type,
                 visualCharacteristics=v_char,
             )
+
+        # LRU cache check on vehicle crop downsampled perceptual fingerprint
+        crop_hash = None
+        if vehicle_crop_bgr.size > 0:
+            thumb = cv2.resize(vehicle_crop_bgr, (24, 24), interpolation=cv2.INTER_AREA)
+            crop_hash = hash(thumb.tobytes())
+            if crop_hash in self._ocr_crop_cache:
+                cached_res, cached_time = self._ocr_crop_cache[crop_hash]
+                if (now_ms - cached_time) < 4000:
+                    cached_res.processedAt = now_ms
+                    return cached_res
 
         best_cand = None
         best_cand_score = -1.0
@@ -821,39 +915,74 @@ class FastALPREngine:
                 )
                 fast_cleaned = PlateValidator.clean_text(fast_raw)
 
-                rapid_raw = ""
+                fast_char_confs = None
+                if best_det and best_det.ocr and best_det.ocr.confidence is not None:
+                    raw_cc = best_det.ocr.confidence
+                    if isinstance(raw_cc, (list, tuple, np.ndarray)):
+                        fast_char_confs = [round(float(c) * 100.0, 1) for c in raw_cc]
+
+                fast_min_char = (
+                    min(fast_char_confs)
+                    if (fast_char_confs and len(fast_char_confs) > 0)
+                    else fast_conf
+                )
+
+                def _rank_fallback(txt: str, conf_val: float, min_char_val: float) -> tuple:
+                    if not txt or is_non_plate_placeholder(txt):
+                        return (-1, -1, -1, -1, -1, -1.0)
+                    vinfo = PlateValidator.validate_indian_registration(txt)
+                    incomplete = is_incomplete_plate_fragment(txt, vinfo)
+                    return (
+                        1 if (vinfo["is_valid"] and not incomplete) else 0,
+                        1 if vinfo["is_valid"] else 0,
+                        1 if min_char_val >= 50.0 else 0,
+                        1 if len(txt) >= 7 else 0,
+                        min(len(txt), 11),
+                        conf_val,
+                    )
+
+                rapid_cleaned = ""
                 rapid_conf = 0.0
+                rapid_best_rank = (-1, -1, -1, -1, -1, -1.0)
                 try:
                     if self._rapid_ocr is None:
                         from rapidocr_onnxruntime import RapidOCR
                         self._rapid_ocr = RapidOCR()
-                    ocr_out, _ = self._rapid_ocr(prep)
-                    if ocr_out and len(ocr_out) > 0:
-                        rapid_raw = ocr_out[0][1]
-                        rapid_conf = float(ocr_out[0][2]) * 100.0
+                    for cand_img in (tight_plate, prep):
+                        ocr_out, _ = self._rapid_ocr(cand_img)
+                        if ocr_out and len(ocr_out) > 0:
+                            c_raw = ocr_out[0][1]
+                            c_conf = float(ocr_out[0][2]) * 100.0
+                            c_clean = PlateValidator.clean_text(c_raw)
+                            c_rank = _rank_fallback(c_clean, c_conf, c_conf)
+                            if c_rank > rapid_best_rank:
+                                rapid_best_rank = c_rank
+                                rapid_cleaned = c_clean
+                                rapid_conf = c_conf
+                            if c_rank[0] == 1 and c_conf >= 82.0:
+                                break
                 except Exception:
                     pass
-                rapid_cleaned = PlateValidator.clean_text(rapid_raw)
 
-                if len(rapid_cleaned) >= len(fast_cleaned):
+                if rapid_cleaned and rapid_best_rank > _rank_fallback(fast_cleaned, fast_conf, fast_min_char):
                     chosen_text = rapid_cleaned
                     chosen_conf = rapid_conf
                     ocr_engine_used = "RapidOCR (Fallback)"
-                else:
+                    chosen_char_confs = [round(chosen_conf, 1)] * len(chosen_text)
+                elif fast_cleaned:
                     chosen_text = fast_cleaned
                     chosen_conf = fast_conf
                     ocr_engine_used = "FastALPR (Fallback)"
-
-                if chosen_text:
-                    chosen_char_confs = [round(chosen_conf, 1)] * len(chosen_text)
+                    if fast_char_confs and len(fast_char_confs) >= len(chosen_text):
+                        chosen_char_confs = fast_char_confs[:len(chosen_text)]
+                    else:
+                        chosen_char_confs = [round(chosen_conf, 1)] * len(chosen_text)
 
             # -------------------------------------------------------------
             # Stage C: Indian Registration Format Validation & Recognition State
             # -------------------------------------------------------------
             valid_info = PlateValidator.validate_indian_registration(chosen_text)
             is_valid = valid_info["is_valid"]
-            is_readable = bool(chosen_text and len(chosen_text) >= 4)
-            min_char = min(chosen_char_confs) if chosen_char_confs else chosen_conf
 
             rec_state, vstatus = determine_recognition_state(
                 plate_text=chosen_text,
@@ -863,13 +992,18 @@ class FastALPREngine:
                 vote_count=1,
                 is_distance_gated=False,
             )
+            is_readable = rec_state != "UNREADABLE"
+            is_incomplete = is_incomplete_plate_fragment(chosen_text, valid_info) if is_readable else False
+            clean_chosen = PlateValidator.clean_text(chosen_text)
 
             single_result = ANPRResult(
-                plateText=chosen_text if is_readable else "",
+                plateText=clean_chosen if is_readable else "",
+                rawOcrText=clean_chosen or None,
                 confidence=round(chosen_conf, 1),
                 isReadable=is_readable,
-                isValidFormat=(rec_state in ["CONFIRMED", "TENTATIVE"]),
-                formatType=valid_info["format_type"] if is_valid else "invalid",
+                isValidFormat=bool(is_valid and not is_incomplete),
+                isIncompleteCandidate=is_incomplete,
+                formatType=valid_info["format_type"] if (is_valid and not is_incomplete) else "invalid",
                 validationStatus=vstatus,
                 recognitionState=rec_state,
                 isSyntacticMatch=valid_info.get("is_syntactic_match", False),
@@ -877,7 +1011,7 @@ class FastALPREngine:
                 stateCode=valid_info.get("state_code"),
                 rtoCode=valid_info.get("rto_code"),
                 series=valid_info.get("series"),
-                plateNumber=chosen_text if is_readable else "",
+                plateNumber=clean_chosen if is_readable else "",
                 cropDataUrl=plate_b64,
                 plateCropDataUrl=plate_b64,
                 vehicleCropDataUrl=veh_crop_b64,
@@ -889,7 +1023,7 @@ class FastALPREngine:
                 isDualRow=is_dual_row,
                 stateName=valid_info.get("state_name"),
                 rtoOffice=valid_info.get("rto_office"),
-                ocrModel=ocr_engine_used,
+                ocrModel=ocr_engine_used if clean_chosen else "None (Unrecognized)",
                 vehicleClass=vehicle_class,
                 vehicleColor=veh_color,
                 vehicleColorHex=veh_color_hex,
@@ -906,8 +1040,17 @@ class FastALPREngine:
                     consensus.vehicleCategory = v_category
                     consensus.bodyType = b_type
                     consensus.visualCharacteristics = v_char
+                    if crop_hash is not None:
+                        if len(self._ocr_crop_cache) > 300:
+                            self._ocr_crop_cache.clear()
+                        self._ocr_crop_cache[crop_hash] = (consensus, now_ms)
                     return consensus
                 single_result.attempts = self.voting_tracker.attempts.get(track_id, 1)
+
+            if crop_hash is not None:
+                if len(self._ocr_crop_cache) > 300:
+                    self._ocr_crop_cache.clear()
+                self._ocr_crop_cache[crop_hash] = (single_result, now_ms)
 
             return single_result
 
@@ -926,7 +1069,7 @@ class FastALPREngine:
             cropDataUrl=veh_crop_b64,
             attempts=self.voting_tracker.attempts.get(track_id, 1) if track_id is not None else 1,
             processedAt=now_ms,
-            ocrModel="Awiros ANPR-OCR",
+            ocrModel="None (Unlocalized)",
             vehicleClass=vehicle_class,
             vehicleColor=veh_color,
             vehicleColorHex=veh_color_hex,
@@ -1045,6 +1188,7 @@ class FastALPREngine:
             text = awiros_res["text"] if awiros_res and awiros_res.get("text") else ""
             ocr_conf = float(awiros_res.get("confidence", 0.0)) if awiros_res else 0.0
             char_confs = awiros_res.get("char_confidences") if awiros_res else None
+            ocr_engine_used = "Awiros ANPR-OCR (PP-OCRv5)"
 
             if not text:
                 try:
@@ -1057,27 +1201,41 @@ class FastALPREngine:
                         text = PlateValidator.clean_text(ocr_out[0][1])
                         ocr_conf = float(ocr_out[0][2]) * 100.0
                         char_confs = [round(ocr_conf, 1)] * len(text)
+                        ocr_engine_used = "RapidOCR (Fallback)"
                 except Exception:
                     pass
 
             valid_info = PlateValidator.validate_indian_registration(text)
-            is_valid = valid_info["is_valid"] and (ocr_conf >= 55.0)
-            is_readable = bool(text and len(text) >= 4)
+            rec_state, vstatus = determine_recognition_state(
+                plate_text=text,
+                confidence=ocr_conf,
+                is_valid_format=valid_info["is_valid"],
+                char_confs=char_confs,
+                vote_count=1,
+                is_distance_gated=False,
+            )
+            is_readable = rec_state != "UNREADABLE"
+            is_incomplete = is_incomplete_plate_fragment(text, valid_info) if is_readable else False
+            is_valid = bool(valid_info["is_valid"] and not is_incomplete)
+            clean_text = PlateValidator.clean_text(text)
 
             plate_b64 = bgr_to_base64_jpeg(plate_crop, quality=90)
             now_ms = int(time.time() * 1000)
 
             anpr_res = ANPRResult(
-                plateText=text if is_readable else "",
+                plateText=clean_text if is_readable else "",
+                rawOcrText=clean_text or None,
                 confidence=round(ocr_conf, 1),
                 isReadable=is_readable,
                 isValidFormat=is_valid,
+                isIncompleteCandidate=is_incomplete,
                 formatType=valid_info["format_type"] if is_valid else "invalid",
-                validationStatus="Valid format" if is_valid else ("Uncertain / Needs Review" if is_readable else "Unreadable"),
+                validationStatus=vstatus,
+                recognitionState=rec_state,
                 stateCode=valid_info.get("state_code"),
                 rtoCode=valid_info.get("rto_code"),
                 series=valid_info.get("series"),
-                plateNumber=text if is_readable else "",
+                plateNumber=clean_text if is_readable else "",
                 cropDataUrl=plate_b64,
                 plateCropDataUrl=plate_b64,
                 charConfidences=char_confs,
@@ -1088,7 +1246,7 @@ class FastALPREngine:
                 isDualRow=is_dual,
                 stateName=valid_info.get("state_name"),
                 rtoOffice=valid_info.get("rto_office"),
-                ocrModel="Awiros ANPR-OCR",
+                ocrModel=ocr_engine_used if text else "None (Unrecognized)",
             )
 
             results.append({
@@ -1100,6 +1258,45 @@ class FastALPREngine:
                 "crop_bgr": plate_crop,
             })
         return results
+
+
+def _anpr_to_image_plate_item(
+    anpr_res: ANPRResult,
+    vehicle_class: str,
+    bbox: BoundingBox,
+) -> ImageANPRPlateItem:
+    """Builds an authoritative ImageANPRPlateItem from an ANPRResult without synthetic fallbacks."""
+    is_readable = bool(anpr_res.isReadable and anpr_res.recognitionState != "UNREADABLE")
+    plate_text = anpr_res.plateText if is_readable else ""
+    return ImageANPRPlateItem(
+        plateText=plate_text,
+        rawOcrText=anpr_res.rawOcrText,
+        confidence=anpr_res.confidence,
+        isReadable=is_readable,
+        isValidFormat=anpr_res.isValidFormat,
+        isIncompleteCandidate=anpr_res.isIncompleteCandidate,
+        formatType=anpr_res.formatType or "invalid",
+        validationStatus=anpr_res.validationStatus or ("Candidate needs review" if is_readable else "Plate unreadable"),
+        recognitionState=anpr_res.recognitionState or ("NEEDS_REVIEW" if is_readable else "UNREADABLE"),
+        isSyntacticMatch=anpr_res.isSyntacticMatch,
+        standardNormalizedPlate=anpr_res.standardNormalizedPlate,
+        stateCode=anpr_res.stateCode,
+        stateName=anpr_res.stateName,
+        rtoCode=anpr_res.rtoCode,
+        rtoOffice=anpr_res.rtoOffice,
+        isDualRow=anpr_res.isDualRow,
+        vehicleClass=vehicle_class,
+        vehicleColor=anpr_res.vehicleColor,
+        vehicleColorHex=anpr_res.vehicleColorHex,
+        vehicleCategory=anpr_res.vehicleCategory,
+        bodyType=anpr_res.bodyType,
+        visualCharacteristics=anpr_res.visualCharacteristics,
+        ocrModel=anpr_res.ocrModel or "Awiros ANPR-OCR",
+        charConfidences=anpr_res.charConfidences,
+        plateCropDataUrl=anpr_res.plateCropDataUrl or anpr_res.cropDataUrl,
+        vehicleCropDataUrl=anpr_res.vehicleCropDataUrl,
+        bbox=bbox,
+    )
 
 
 def detect_image_plates(img_bgr: np.ndarray, detector=None) -> List[ImageANPRPlateItem]:
@@ -1117,13 +1314,21 @@ def detect_image_plates(img_bgr: np.ndarray, detector=None) -> List[ImageANPRPla
     engine = FastALPREngine.get_instance()
 
     h, w = img_bgr.shape[:2]
-    # Detect all entities
-    entities, _ = detector.process_frame(img_bgr, timestamp_sec=0.0)
+    # Detect all entities statelessly without ByteTrack min_hits hysteresis
     plates_found: List[ImageANPRPlateItem] = []
 
     veh_classes = {"car", "truck/bus", "two-wheeler", "three-wheeler", "auto-rickshaw", "truck", "bus", "motorcycle", "van"}
 
-    for ent in entities:
+    if hasattr(detector, "detect_static_vehicles") and getattr(detector, "model", None) is not None:
+        raw_ents = detector.detect_static_vehicles(img_bgr)
+        iter_ents = [
+            type("_StaticEnt", (), {"class_name": d["class"], "bbox": d["bbox"]})()
+            for d in raw_ents
+        ]
+    else:
+        iter_ents, _ = detector.process_frame(img_bgr, timestamp_sec=0.0)
+
+    for ent in iter_ents:
         if ent.class_name in veh_classes:
             bx = max(0, int(ent.bbox.x * w))
             by = max(0, int(ent.bbox.y * h))
@@ -1138,61 +1343,20 @@ def detect_image_plates(img_bgr: np.ndarray, detector=None) -> List[ImageANPRPla
                 continue
 
             anpr_res = engine.process_vehicle_crop(veh_crop, vehicle_class=ent.class_name)
-            if anpr_res.plateText or anpr_res.isValidFormat or anpr_res.isReadable:
-                item = ImageANPRPlateItem(
-                    plateText=anpr_res.plateText or "UNREADABLE",
-                    confidence=anpr_res.confidence,
-                    isReadable=anpr_res.isReadable,
-                    isValidFormat=anpr_res.isValidFormat,
-                    formatType=anpr_res.formatType or "invalid",
-                    validationStatus=anpr_res.validationStatus or "Uncertain / Needs Review",
-                    stateCode=anpr_res.stateCode,
-                    stateName=anpr_res.stateName,
-                    rtoCode=anpr_res.rtoCode,
-                    rtoOffice=anpr_res.rtoOffice,
-                    isDualRow=anpr_res.isDualRow,
-                    vehicleClass=ent.class_name,
-                    vehicleColor=anpr_res.vehicleColor,
-                    vehicleColorHex=anpr_res.vehicleColorHex,
-                    vehicleCategory=anpr_res.vehicleCategory,
-                    bodyType=anpr_res.bodyType,
-                    visualCharacteristics=anpr_res.visualCharacteristics,
-                    ocrModel=anpr_res.ocrModel or "Awiros ANPR-OCR",
-                    charConfidences=anpr_res.charConfidences,
-                    plateCropDataUrl=anpr_res.plateCropDataUrl or anpr_res.cropDataUrl,
-                    vehicleCropDataUrl=anpr_res.vehicleCropDataUrl,
-                    bbox=ent.bbox,
-                )
-                plates_found.append(item)
+            if anpr_res.plateText or anpr_res.isValidFormat or anpr_res.isReadable or anpr_res.rawOcrText:
+                plates_found.append(_anpr_to_image_plate_item(anpr_res, ent.class_name, ent.bbox))
 
     # If no plates found via vehicle detector, run plate detector directly across the full image
     if len(plates_found) == 0:
         anpr_res = engine.process_vehicle_crop(img_bgr, vehicle_class="vehicle")
-        if anpr_res.plateText or anpr_res.isValidFormat or anpr_res.isReadable:
-            plates_found.append(ImageANPRPlateItem(
-                plateText=anpr_res.plateText or "UNREADABLE",
-                confidence=anpr_res.confidence,
-                isReadable=anpr_res.isReadable,
-                isValidFormat=anpr_res.isValidFormat,
-                formatType=anpr_res.formatType or "invalid",
-                validationStatus=anpr_res.validationStatus or "Uncertain / Needs Review",
-                stateCode=anpr_res.stateCode,
-                stateName=anpr_res.stateName,
-                rtoCode=anpr_res.rtoCode,
-                rtoOffice=anpr_res.rtoOffice,
-                isDualRow=anpr_res.isDualRow,
-                vehicleClass="Vehicle",
-                vehicleColor=anpr_res.vehicleColor,
-                vehicleColorHex=anpr_res.vehicleColorHex,
-                vehicleCategory=anpr_res.vehicleCategory,
-                bodyType=anpr_res.bodyType,
-                visualCharacteristics=anpr_res.visualCharacteristics,
-                ocrModel=anpr_res.ocrModel or "Awiros ANPR-OCR",
-                charConfidences=anpr_res.charConfidences,
-                plateCropDataUrl=anpr_res.plateCropDataUrl or anpr_res.cropDataUrl,
-                vehicleCropDataUrl=anpr_res.vehicleCropDataUrl,
-                bbox=BoundingBox(x=0.0, y=0.0, width=1.0, height=1.0),
-            ))
+        if anpr_res.plateText or anpr_res.isValidFormat or anpr_res.isReadable or anpr_res.rawOcrText:
+            plates_found.append(
+                _anpr_to_image_plate_item(
+                    anpr_res,
+                    "Vehicle",
+                    BoundingBox(x=0.0, y=0.0, width=1.0, height=1.0),
+                )
+            )
 
     return plates_found
 
@@ -1242,9 +1406,23 @@ class PlateVotingTracker:
                 self.best_guess_plates[track_id] = reading
             return self.confirmed_plates.get(track_id)
 
-        clean_text = reading.plateText.upper().replace(" ", "").strip()
-        if not clean_text:
+        clean_text = PlateValidator.clean_text(reading.rawOcrText or reading.plateText)
+        if not clean_text or is_non_plate_placeholder(clean_text):
             return self.confirmed_plates.get(track_id)
+
+        # Preserve already confirmed authoritative complete track reads unless a stronger complete read arrives
+        existing_confirmed = self.confirmed_plates.get(track_id)
+        if existing_confirmed is not None:
+            can_upgrade = (
+                reading.isValidFormat
+                and not is_incomplete_plate_fragment(clean_text)
+                and (
+                    not existing_confirmed.isValidFormat
+                    or reading.confidence > (existing_confirmed.confidence + 4.0)
+                )
+            )
+            if not can_upgrade:
+                return existing_confirmed
 
         # Track sharpest crop
         if crop_bgr is not None and crop_bgr.size > 0:
@@ -1295,8 +1473,24 @@ class PlateVotingTracker:
 
         voted_text = "".join(consensus_chars)
         valid_info = PlateValidator.validate_indian_registration(voted_text)
-        total_votes = len([r for r in history if r["text"] == voted_text])
-        mean_conf = float(np.mean([r["conf"] for r in history if r["text"] == voted_text]))
+        exact_matches = [r for r in history if r["text"] == voted_text]
+        if exact_matches:
+            total_votes = len(exact_matches)
+            mean_conf = float(np.mean([r["conf"] for r in exact_matches]))
+        else:
+            min_char_votes = min(
+                (
+                    Counter(r["text"][idx] for r in history if len(r["text"]) == consensus_len).most_common(1)[0][1]
+                    for idx in range(consensus_len)
+                ),
+                default=1,
+            )
+            total_votes = max(1, min_char_votes)
+            mean_conf = (
+                float(np.mean(avg_char_confs))
+                if avg_char_confs
+                else float(np.mean([r["conf"] for r in history]))
+            )
 
         sharp_info = self.best_sharp_crops.get(track_id, {})
         plate_b64 = sharp_info.get("plate_crop_b64") or reading.plateCropDataUrl
@@ -1313,13 +1507,17 @@ class PlateVotingTracker:
         )
 
         is_confirmed = (rec_state == "CONFIRMED")
+        is_readable = (rec_state != "UNREADABLE")
+        is_incomplete = is_incomplete_plate_fragment(voted_text, valid_info) if is_readable else False
 
         consensus_result = ANPRResult(
-            plateText=voted_text,
+            plateText=voted_text if is_readable else "",
+            rawOcrText=voted_text or None,
             confidence=round(mean_conf, 1),
-            isReadable=True,
-            isValidFormat=(rec_state in ["CONFIRMED", "TENTATIVE"]),
-            formatType=valid_info["format_type"] if valid_info["is_valid"] else "invalid",
+            isReadable=is_readable,
+            isValidFormat=bool(valid_info["is_valid"] and not is_incomplete),
+            isIncompleteCandidate=is_incomplete,
+            formatType=valid_info["format_type"] if (valid_info["is_valid"] and not is_incomplete) else "invalid",
             validationStatus=vstatus,
             recognitionState=rec_state,
             isSyntacticMatch=valid_info.get("is_syntactic_match", False),
@@ -1327,7 +1525,7 @@ class PlateVotingTracker:
             stateCode=valid_info.get("state_code"),
             rtoCode=valid_info.get("rto_code"),
             series=valid_info.get("series"),
-            plateNumber=voted_text,
+            plateNumber=voted_text if is_readable else "",
             cropDataUrl=plate_b64,
             plateCropDataUrl=plate_b64,
             vehicleCropDataUrl=veh_b64,
@@ -1339,7 +1537,7 @@ class PlateVotingTracker:
             isDualRow=reading.isDualRow,
             stateName=valid_info.get("state_name"),
             rtoOffice=valid_info.get("rto_office"),
-            ocrModel="Awiros ANPR-OCR",
+            ocrModel=reading.ocrModel,
             vehicleClass=reading.vehicleClass,
         )
 
@@ -1387,6 +1585,13 @@ class PlateVotingTracker:
         self.vote_attempts.clear()
 
     def prune(self, active_track_ids: set[int]):
-        for tid in list(self.readings_history.keys()):
-            if tid not in active_track_ids:
-                pass
+        """Purges expired/removed track IDs so reused tracker IDs never inherit another vehicle's plate."""
+        for store in (
+            self.readings_history,
+            self.best_sharp_crops,
+            self.confirmed_plates,
+            self.best_guess_plates,
+            self.vote_attempts,
+        ):
+            for tid in [k for k in list(store.keys()) if k not in active_track_ids]:
+                store.pop(tid, None)

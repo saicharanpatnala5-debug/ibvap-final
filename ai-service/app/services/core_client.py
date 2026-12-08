@@ -23,7 +23,13 @@ class CoreServiceClient:
                 resp = await client.get(url, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json()
-                    return [VirtualZone(**item) for item in data]
+                    zones_out: list[VirtualZone] = []
+                    for item in data or []:
+                        try:
+                            zones_out.append(VirtualZone(**item))
+                        except Exception:
+                            pass
+                    return zones_out
         except Exception as e:
             print(f"[IBVAP CoreClient Notice] Core-service unreachable at {url}: {e}. Operating with local zones.")
 

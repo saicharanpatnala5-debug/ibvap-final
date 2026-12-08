@@ -423,6 +423,9 @@ class TrackingManager:
         ]
         for lid in stale_lost:
             self.lost_pool.pop(lid, None)
+            for k in list(self.id_aliases.keys()):
+                if self.id_aliases[k] == lid:
+                    self.id_aliases.pop(k, None)
 
         # EMIT ONLY CONFIRMED TRACKS!
         # This completely filters out 1-frame or 2-frame ghost track flickers.
@@ -455,7 +458,11 @@ class TrackingManager:
                         anpr=record.anpr,
                         headBbox=head_b,
                         footpoint=record.current_footpoint,
-                        isLoitering=record.velocity < 5.0 and record.hits >= 30,
+                        isLoitering=(
+                            (record.current_class or "").lower() in ("person", "pedestrian", "rider")
+                            and record.velocity < 5.0
+                            and record.hits >= 30
+                        ),
                     )
                 )
 
@@ -479,7 +486,12 @@ class TrackingManager:
         new_foot_x = new_box.x + new_box.width / 2.0
         new_foot_y = new_box.y + new_box.height
         new_raw_class = det["class"]
-        new_tracking_class = "vehicle" if new_raw_class in ["car", "truck", "bus", "truck/bus", "three-wheeler", "auto-rickshaw"] else new_raw_class
+        if new_raw_class in ["car", "truck", "bus", "truck/bus", "three-wheeler", "auto-rickshaw"]:
+            new_tracking_class = "vehicle"
+        elif new_raw_class in ["two-wheeler", "motorcycle", "bicycle"]:
+            new_tracking_class = "two_wheeler"
+        else:
+            new_tracking_class = new_raw_class
         new_hist = getattr(det.get("appearance"), "colorHist", None)
 
         best_id = None

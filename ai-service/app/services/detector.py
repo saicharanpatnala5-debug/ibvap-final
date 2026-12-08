@@ -39,6 +39,8 @@ class SurveillanceDetector:
         self.model = None
         self.active_model_name = "unloaded"
         self.device = "cpu"
+        self.imgsz: int = settings.IMGSZ
+        self._fallback_track_seq: int = -1
         self.tracker_config_path = self._resolve_tracker_config()
         self.tracking_manager = TrackingManager(
             min_hits=settings.MIN_HITS,
@@ -94,7 +96,7 @@ class SurveillanceDetector:
         if hasattr(self.model, "names") and self.model.names:
             self.target_class_ids = [k for k, v in self.model.names.items() if v in ALLOWED_CLASSES]
         if imgsz is not None:
-            settings.IMGSZ = imgsz
+            self.imgsz = int(imgsz)
         self.reset()
 
     def set_quality(self, quality: str):
@@ -194,6 +196,9 @@ class SurveillanceDetector:
             b1 = cand["bbox"]
             cand_area = b1.width * b1.height
             cand_cls = cand.get("class", "").lower()
+            # Suppress giant scene envelope boxes (> 0.28 area or > 0.55 width/height) (Issue I-06)
+            if cand_area > 0.28 or (b1.width > 0.55 and b1.height > 0.55):
+                continue
             should_keep = True
 
             for i, kept in enumerate(selected):
@@ -224,7 +229,7 @@ class SurveillanceDetector:
                 # 1. Enveloping Giant Box Suppression (Intersection over Smaller Area >= 0.65)
                 # When a huge hallucinated box covers a compact real vehicle box (> 2.5x area ratio),
                 # always suppress the giant envelope box in favor of the tight vehicle hull.
-                if is_cand_four_wheel and is_kept_four_wheel and ios >= 0.65:
+                if is_cand_four_wheel and is_kept_four_wheel and ios >= 0.65 and min(cand_area, kept_area) >= 0.005:
                     if larger_area >= 2.5 * smaller_area:
                         if cand_area > kept_area:
                             # Candidate is the giant hallucinated box -> reject candidate
@@ -292,7 +297,11 @@ class SurveillanceDetector:
 
         persons = [d for d in detections if d["class"] == "person"]
         bikes = [d for d in detections if d["class"] in ["motorcycle", "bicycle"]]
-        vehicles = [d for d in detections if d["class"] in ["car", "truck", "bus"]]
+        vehicles = [
+            d
+            for d in detections
+            if d["class"] in ["car", "truck", "bus", "truck/bus", "auto-rickshaw", "three-wheeler", "van"]
+        ]
         accessories = [d for d in detections if d["class"] in ["backpack", "handbag", "suitcase"]]
 
         fused_person_ids = set()
@@ -359,15 +368,65 @@ class SurveillanceDetector:
 
         mapped_vehicles = []
         for v in vehicles:
-            # Aspect-ratio heuristic removed (fragile on frontal cars).
-            # Heavy commercial vehicles are unified to 'truck/bus', passenger vehicles retain 'car'.
-            if v["class"] in ["truck", "bus"]:
+            raw_v_cls = v["class"].lower()
+            if raw_v_cls in ["auto-rickshaw", "three-wheeler"]:
+                v["class"] = "auto-rickshaw"
+            elif raw_v_cls in ["truck", "bus", "truck/bus"]:
                 v["class"] = "truck/bus"
             else:
                 v["class"] = "car"
             mapped_vehicles.append(v)
 
         return mapped_two_wheelers + mapped_pedestrians + mapped_vehicles + accessories
+
+    def detect_static_vehicles(self, frame_bgr: np.ndarray) -> list[dict]:
+        """
+        Stateless single-image vehicle localization returning Indian-traffic mapped
+        detections immediately (bypassing multi-frame ByteTrack min_hits hysteresis
+        and without mutating active stream tracker state).
+        """
+        if frame_bgr is None or frame_bgr.size == 0 or self.model is None:
+            return []
+
+        h, w = frame_bgr.shape[:2]
+        raw_detections: list[dict] = []
+        predict_kwargs = {
+            "source": frame_bgr,
+            "conf": settings.CONF_THRESHOLD,
+            "iou": settings.IOU_THRESHOLD,
+            "imgsz": self.imgsz,
+            "device": self.device,
+            "verbose": False,
+            "agnostic_nms": True,
+        }
+        if self.target_class_ids:
+            predict_kwargs["classes"] = self.target_class_ids
+
+        results = self.model.predict(**predict_kwargs)
+        if results and len(results) > 0 and results[0].boxes is not None:
+            for box in results[0].boxes:
+                cls_id = int(box.cls[0].item())
+                cls_name = self.model.names.get(cls_id, "unknown")
+                if cls_name not in ALLOWED_CLASSES:
+                    continue
+                raw_conf = float(box.conf[0].item())
+                xyxy = box.xyxy[0].cpu().numpy()
+                x1, y1, x2, y2 = xyxy
+                norm_w = min(1.0, float((x2 - x1) / max(1, w)))
+                norm_h = min(1.0, float((y2 - y1) / max(1, h)))
+                norm_x = max(0.0, float(x1 / max(1, w)))
+                norm_y = max(0.0, float(y1 / max(1, h)))
+                if norm_w * norm_h < 0.0005:
+                    continue
+                raw_detections.append({
+                    "id": len(raw_detections) + 1,
+                    "class": cls_name,
+                    "conf": int(round(raw_conf * 100)),
+                    "bbox": BoundingBox(x=norm_x, y=norm_y, width=norm_w, height=norm_h),
+                })
+
+        deduped = self._filter_duplicate_vehicles(raw_detections)
+        return self._map_indian_traffic_classes(deduped, w, h)
 
     def process_frame(
         self,
@@ -396,7 +455,7 @@ class SurveillanceDetector:
                     "tracker": self.tracker_config_path,
                     "conf": settings.CONF_THRESHOLD,
                     "iou": settings.IOU_THRESHOLD,
-                    "imgsz": settings.IMGSZ,
+                    "imgsz": self.imgsz,
                     "device": self.device,
                     "verbose": False,
                     "agnostic_nms": True,
@@ -425,7 +484,11 @@ class SurveillanceDetector:
                         xyxy = box.xyxy[0].cpu().numpy()
                         x1, y1, x2, y2 = xyxy
                         conf_pct = int(round(raw_conf * 100))
-                        track_id = int(box.id[0].item()) if box.id is not None else int(time.time() * 1000) % 9999
+                        if box.id is not None:
+                            track_id = int(box.id[0].item())
+                        else:
+                            track_id = self._fallback_track_seq
+                            self._fallback_track_seq -= 1
 
                         # Normalized bounding box (0 to 1)
                         norm_w = min(1.0, float((x2 - x1) / w))
@@ -548,9 +611,13 @@ class SurveillanceDetector:
 
         self.async_anpr.record_frame(vehicle_count=veh_in_frame)
 
-        # Prune plate voter
-        active_ids = {e.id for e in entities}
+        # Prune plate voter and subclass state across active + short-lost relink tracks so expired reused IDs never leak
+        active_ids = set(self.tracking_manager.tracks.keys()) | set(self.tracking_manager.lost_pool.keys())
         self.plate_voter.prune(active_ids)
+        for stale_tid in [tid for tid in list(self.vehicle_class_votes.keys()) if tid not in active_ids]:
+            self.vehicle_class_votes.pop(stale_tid, None)
+        for stale_tid in [tid for tid in list(self.vehicle_class_confirmed.keys()) if tid not in active_ids]:
+            self.vehicle_class_confirmed.pop(stale_tid, None)
 
         # Stage C: Optional Weapon Detection (Feature Flag: WEAPON_DETECTION, OFF by default)
         weapons = []

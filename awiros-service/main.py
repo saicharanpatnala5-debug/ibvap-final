@@ -9,6 +9,8 @@ import sys
 import copy
 import base64
 import time
+import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 
@@ -76,14 +78,29 @@ MODEL_CONFIG = {
 
 IMAGE_SHAPE = [3, 48, 320]
 
-app = FastAPI(title="Awiros Indian ANPR-OCR Service", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    load_ocr_engine()
+    yield
+
+
+app = FastAPI(title="Awiros Indian ANPR-OCR Service", version="1.0.0", lifespan=lifespan)
+
+_allowed_origins = [
+    origin.strip()
+    for origin in os.environ.get(
+        "AWIROS_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3001,http://127.0.0.1:3001,http://localhost:8000,http://127.0.0.1:8000",
+    ).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Service-Token"],
 )
 
 model = None
@@ -115,9 +132,71 @@ def load_ocr_engine():
     print(f"[AwirosOCR] Successfully loaded model weights on {device}")
 
 
-@app.on_event("startup")
-def startup_event():
-    load_ocr_engine()
+def _infer_single_crop(crop_bgr: np.ndarray) -> tuple[str, float]:
+    tensor = paddle.to_tensor(np.expand_dims(preprocess_image(crop_bgr), axis=0))
+    with paddle.no_grad():
+        preds = model(tensor)
+    if isinstance(preds, dict):
+        pred_tensor = preds.get("ctc", next(iter(preds.values())))
+    elif isinstance(preds, (list, tuple)):
+        pred_tensor = preds[0]
+    else:
+        pred_tensor = preds
+    post_res = post_process(pred_tensor.numpy())
+    if isinstance(post_res, (list, tuple)) and len(post_res) > 0:
+        return str(post_res[0][0] or ""), float(post_res[0][1] or 0.0)
+    return "", 0.0
+
+
+def _run_ocr_sync(img_bgr: np.ndarray, is_dual_row_override: Optional[bool] = None) -> dict:
+    if model is None or post_process is None:
+        load_ocr_engine()
+
+    start_t = time.perf_counter()
+    h, w = img_bgr.shape[:2]
+    aspect_ratio = float(w) / float(max(1, h))
+    is_dual_row = is_dual_row_override if is_dual_row_override is not None else (aspect_ratio < 2.1)
+
+    raw_text, conf = _infer_single_crop(img_bgr)
+    clean_plate_number = "".join(ch for ch in raw_text.upper() if ch.isalnum()).strip()
+
+    # For genuine 2-row plates (square/tall motorcycle or auto-rickshaw plates), also evaluate
+    # horizontally joined top+bottom halves and accept if it yields a cleaner, fuller registration.
+    if is_dual_row and h >= 24 and w >= 24:
+        mid_y = h // 2
+        top_half = img_bgr[0:min(h, mid_y + max(2, h // 12)), :]
+        bot_half = img_bgr[max(0, mid_y - max(2, h // 12)):h, :]
+        if top_half.size > 0 and bot_half.size > 0:
+            th, tw = top_half.shape[:2]
+            bh, bw = bot_half.shape[:2]
+            target_h = max(th, bh, 24)
+            top_r = cv2.resize(top_half, (max(1, int(tw * target_h / max(1, th))), target_h), interpolation=cv2.INTER_CUBIC)
+            bot_r = cv2.resize(bot_half, (max(1, int(bw * target_h / max(1, bh))), target_h), interpolation=cv2.INTER_CUBIC)
+            spacer = np.zeros((target_h, 8, 3), dtype=np.uint8)
+            stitched = np.hstack([top_r, spacer, bot_r])
+            s_text, s_conf = _infer_single_crop(stitched)
+            s_clean = "".join(ch for ch in s_text.upper() if ch.isalnum()).strip()
+            if (
+                len(s_clean) >= 7
+                and (
+                    len(clean_plate_number) < 7
+                    or (len(s_clean) > len(clean_plate_number) and s_conf >= 0.72)
+                    or (len(s_clean) == len(clean_plate_number) and s_conf > conf + 0.08)
+                )
+            ):
+                clean_plate_number = s_clean
+                conf = s_conf
+
+    base_c = round(float(conf) * 100.0, 1)
+    char_confs = [base_c] * len(clean_plate_number) if (clean_plate_number and conf > 0) else None
+    latency_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
+    return {
+        "text": clean_plate_number,
+        "confidence": round(float(conf) * 100.0, 2),
+        "is_dual_row": is_dual_row,
+        "char_confidences": char_confs,
+        "latency_ms": latency_ms,
+    }
 
 
 def resize_for_rec(img_bgr, target_shape=IMAGE_SHAPE):
@@ -181,51 +260,14 @@ async def read_plate(req: OCRRequest):
     if img_bgr is None or img_bgr.size == 0:
         raise HTTPException(status_code=400, detail="Could not decode image")
 
-    start_t = time.perf_counter()
-    h, w = img_bgr.shape[:2]
-    aspect_ratio = float(w) / float(max(1, h))
-    # Dual row plates in India are typically square or tall (aspect ratio < 2.0, e.g. 1.2 to 1.8)
-    is_dual_row = req.is_dual_row if req.is_dual_row is not None else (aspect_ratio < 2.1)
-
-    tensor = paddle.to_tensor(np.expand_dims(preprocess_image(img_bgr), axis=0))
-    with paddle.no_grad():
-        preds = model(tensor)
-
-    if isinstance(preds, dict):
-        pred_tensor = preds.get("ctc", next(iter(preds.values())))
-    elif isinstance(preds, (list, tuple)):
-        pred_tensor = preds[0]
-    else:
-        pred_tensor = preds
-
-    post_res = post_process(pred_tensor.numpy())
-    text = ""
-    conf = 0.0
-    if isinstance(post_res, (list, tuple)) and len(post_res) > 0:
-        text, conf = post_res[0]
-
-    # Clean recognized string
-    clean_text = "".join(ch for ch in text.upper() if ch.isalnum() or ch == " ").strip()
-
-    # If dual row and text contains multiple words or lines, join them cleanly
-    clean_plate_number = clean_text.replace(" ", "")
-
-    # Calculate per-character approximate confidences distributed around the CTC sequence score
-    char_confs = None
-    if clean_plate_number and conf > 0:
-        base_c = round(float(conf) * 100, 1)
-        # Squeeze slightly per character for realistic evidence inspection
-        char_confs = [min(100.0, max(20.0, base_c + (i % 3 - 1) * 2.0)) for i in range(len(clean_plate_number))]
-
-    latency_ms = round((time.perf_counter() - start_t) * 1000, 2)
-
+    res = await asyncio.to_thread(_run_ocr_sync, img_bgr, req.is_dual_row)
     return OCRResponse(
         status="ok",
-        text=clean_plate_number,
-        confidence=round(float(conf) * 100, 2),
-        is_dual_row=is_dual_row,
-        char_confidences=char_confs,
-        latency_ms=latency_ms,
+        text=res["text"],
+        confidence=res["confidence"],
+        is_dual_row=res["is_dual_row"],
+        char_confidences=res["char_confidences"],
+        latency_ms=res["latency_ms"],
     )
 
 
@@ -237,38 +279,14 @@ async def ocr_upload(file: UploadFile = File(...)):
     if img_bgr is None or img_bgr.size == 0:
         raise HTTPException(status_code=400, detail="Could not decode uploaded file")
 
-    start_t = time.perf_counter()
-    h, w = img_bgr.shape[:2]
-    aspect_ratio = float(w) / float(max(1, h))
-    is_dual_row = (aspect_ratio < 2.1)
-
-    tensor = paddle.to_tensor(np.expand_dims(preprocess_image(img_bgr), axis=0))
-    with paddle.no_grad():
-        preds = model(tensor)
-
-    if isinstance(preds, dict):
-        pred_tensor = preds.get("ctc", next(iter(preds.values())))
-    elif isinstance(preds, (list, tuple)):
-        pred_tensor = preds[0]
-    else:
-        pred_tensor = preds
-
-    post_res = post_process(pred_tensor.numpy())
-    text, conf = ("", 0.0)
-    if isinstance(post_res, (list, tuple)) and len(post_res) > 0:
-        text, conf = post_res[0]
-
-    clean_plate_number = "".join(ch for ch in text.upper() if ch.isalnum())
-    char_confs = [round(float(conf) * 100, 1)] * len(clean_plate_number) if clean_plate_number else []
-    latency_ms = round((time.perf_counter() - start_t) * 1000, 2)
-
+    res = await asyncio.to_thread(_run_ocr_sync, img_bgr, None)
     return {
         "status": "ok",
-        "text": clean_plate_number,
-        "confidence": round(float(conf) * 100, 2),
-        "is_dual_row": is_dual_row,
-        "char_confidences": char_confs,
-        "latency_ms": latency_ms,
+        "text": res["text"],
+        "confidence": res["confidence"],
+        "is_dual_row": res["is_dual_row"],
+        "char_confidences": res["char_confidences"] or [],
+        "latency_ms": res["latency_ms"],
         "filename": file.filename,
     }
 
