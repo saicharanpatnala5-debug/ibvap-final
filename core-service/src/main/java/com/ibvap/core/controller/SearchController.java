@@ -52,13 +52,11 @@ public class SearchController {
 
         List<Event> events = Collections.emptyList();
         if (eventRepository != null) {
-            try {
-                events = eventRepository.findAllByOrderByTimestampDesc().stream()
-                        .filter(e -> cameraId == null || Objects.equals(e.getCameraId(), cameraId))
-                        .filter(e -> objectClass == null || (e.getObjectClass() != null && e.getObjectClass().equalsIgnoreCase(objectClass)))
-                        .limit(50)
-                        .collect(Collectors.toList());
-            } catch (Exception ignored) {}
+            events = eventRepository.findAllByOrderByTimestampDesc().stream()
+                    .filter(e -> cameraId == null || Objects.equals(e.getCameraId(), cameraId))
+                    .filter(e -> objectClass == null || (e.getObjectClass() != null && e.getObjectClass().equalsIgnoreCase(objectClass)))
+                    .limit(50)
+                    .collect(Collectors.toList());
         }
 
         return ResponseEntity.ok(Map.of(

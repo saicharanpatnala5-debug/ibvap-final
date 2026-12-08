@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.File;
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -177,7 +178,7 @@ public class WatchlistCleanupMigration {
                 "INSERT INTO schema_migrations (version, description, applied_at, records_deleted) VALUES (?, ?, ?, ?)",
                 MIGRATION_VERSION,
                 "Purge obsolete watchlist alerts and fabricated wording",
-                Instant.now(),
+                Timestamp.from(Instant.now()),
                 totalDeleted
         );
 

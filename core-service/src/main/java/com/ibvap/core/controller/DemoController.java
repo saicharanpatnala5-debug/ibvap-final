@@ -5,8 +5,11 @@ import com.ibvap.core.model.Camera;
 import com.ibvap.core.model.Incident;
 import com.ibvap.core.model.VehicleRecord;
 import com.ibvap.core.model.VirtualZone;
+import com.ibvap.core.config.DatabaseConfig;
 import com.ibvap.core.service.*;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -21,21 +24,32 @@ public class DemoController {
     private final AlertService alertService;
     private final VehicleRegistryService vehicleService;
     private final IncidentService incidentService;
+    private final AnalysisRunService analysisRunService;
     private final AuditService auditService;
+
+    @Value("${ibvap.test.block-dev-reset:false}")
+    private boolean blockDevReset;
 
     @Autowired(required = false)
     public DemoController(CameraService cameraService, ZoneService zoneService, AlertService alertService,
-                          VehicleRegistryService vehicleService, IncidentService incidentService, AuditService auditService) {
+                          VehicleRegistryService vehicleService, IncidentService incidentService,
+                          AnalysisRunService analysisRunService, AuditService auditService) {
         this.cameraService = cameraService;
         this.zoneService = zoneService;
         this.alertService = alertService;
         this.vehicleService = vehicleService;
         this.incidentService = incidentService;
+        this.analysisRunService = analysisRunService;
         this.auditService = auditService;
     }
 
+    public DemoController(CameraService cameraService, ZoneService zoneService, AlertService alertService,
+                          VehicleRegistryService vehicleService, IncidentService incidentService, AuditService auditService) {
+        this(cameraService, zoneService, alertService, vehicleService, incidentService, null, auditService);
+    }
+
     public DemoController(CameraService cameraService, ZoneService zoneService, AlertService alertService, VehicleRegistryService vehicleService) {
-        this(cameraService, zoneService, alertService, vehicleService, null, new AuditService());
+        this(cameraService, zoneService, alertService, vehicleService, null, null, new AuditService());
     }
 
     @PostMapping("/load")
@@ -107,10 +121,26 @@ public class DemoController {
         if (incidentService != null) {
             incidentService.clear();
         }
+        if (analysisRunService != null) {
+            analysisRunService.clear();
+        }
+    }
+
+    public ResponseEntity<Map<String, Object>> clearData(Map<String, String> body) {
+        return clearData(null, body);
     }
 
     @PostMapping("/clear")
-    public ResponseEntity<Map<String, Object>> clearData(@RequestBody(required = false) Map<String, String> body) {
+    public ResponseEntity<Map<String, Object>> clearData(
+            @RequestHeader(value = "X-IBVAP-Test-Cleanup", required = false) String testCleanupHeader,
+            @RequestBody(required = false) Map<String, String> body) {
+        if (("true".equalsIgnoreCase(testCleanupHeader) || blockDevReset) && DatabaseConfig.isProtectedDevDatabase()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "status", "error",
+                    "error", "PROTECTED_DEV_DATABASE",
+                    "message", "Refusing destructive test cleanup against protected development database: " + DatabaseConfig.ACTIVE_DATABASE_URL
+            ));
+        }
         String actor = (body != null && body.containsKey("operator")) ? body.get("operator") : "admin";
         clearDataInternal();
         auditService.log(actor, "RESET_SYSTEM", "SYSTEM", "all",

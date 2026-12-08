@@ -4,6 +4,7 @@ import com.ibvap.core.model.AlertIncident;
 import com.ibvap.core.repository.AlertIncidentRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
@@ -35,11 +36,9 @@ public class AlertService {
 
     public List<AlertIncident> getAll() {
         if (alertRepository != null) {
-            try {
-                return alertRepository.findAllByOrderByTimestampDesc().stream()
-                        .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()))
-                        .collect(Collectors.toList());
-            } catch (Exception ignored) {}
+            return alertRepository.findAllByOrderByTimestampDesc().stream()
+                    .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()))
+                    .collect(Collectors.toList());
         }
         return fallbackAlerts.values().stream()
                 .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()))
@@ -49,11 +48,9 @@ public class AlertService {
 
     public List<AlertIncident> getOpenAlerts() {
         if (alertRepository != null) {
-            try {
-                return alertRepository.findByStatusOrderByTimestampDesc("OPEN").stream()
-                        .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()))
-                        .collect(Collectors.toList());
-            } catch (Exception ignored) {}
+            return alertRepository.findByStatusOrderByTimestampDesc("OPEN").stream()
+                    .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()))
+                    .collect(Collectors.toList());
         }
         return fallbackAlerts.values().stream()
                 .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()))
@@ -64,15 +61,14 @@ public class AlertService {
 
     public Optional<AlertIncident> getById(String id) {
         if (alertRepository != null) {
-            try {
-                return alertRepository.findById(id)
-                        .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()));
-            } catch (Exception ignored) {}
+            return alertRepository.findById(id)
+                    .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()));
         }
         return Optional.ofNullable(fallbackAlerts.get(id))
                 .filter(a -> CURRENT_SCHEMA_VERSION.equals(a.getSchemaVersion()));
     }
 
+    @Transactional
     public AlertIncident createAlert(AlertIncident alert) {
         if (alert.getSchemaVersion() != null && !CURRENT_SCHEMA_VERSION.equals(alert.getSchemaVersion())) {
             return null;
@@ -87,16 +83,18 @@ public class AlertService {
         if (alert.getTimestamp() == null) {
             alert.setTimestamp(Instant.now());
         }
-        if (alert.getStatus() == null) {
+        if (alert.getStatus() == null || alert.getStatus().isBlank()) {
             alert.setStatus("OPEN");
+        }
+        if (alert.getSeverity() == null || alert.getSeverity().isBlank()) {
+            alert.setSeverity("MEDIUM");
+        }
+        if (alert.getType() == null || alert.getType().isBlank()) {
+            alert.setType("ZONE_BREACH");
         }
 
         if (alertRepository != null) {
-            try {
-                alert = alertRepository.save(alert);
-            } catch (Exception ignored) {
-                fallbackAlerts.put(alert.getId(), alert);
-            }
+            alert = alertRepository.save(alert);
         } else {
             fallbackAlerts.put(alert.getId(), alert);
         }
@@ -108,52 +106,41 @@ public class AlertService {
         return alert;
     }
 
+    @Transactional
     public Optional<AlertIncident> acknowledgeAlert(String id, String operator) {
-        Optional<AlertIncident> alertOpt = getById(id);
-        if (alertOpt.isEmpty()) return Optional.empty();
-        AlertIncident alert = alertOpt.get();
-        alert.setStatus("ACKNOWLEDGED");
-
-        if (alertRepository != null) {
-            try {
-                alert = alertRepository.save(alert);
-            } catch (Exception ignored) {
-                fallbackAlerts.put(id, alert);
-            }
-        } else {
-            fallbackAlerts.put(id, alert);
-        }
-
-        auditService.log(operator != null ? operator : "operator", "ACKNOWLEDGE", "ALERT", id,
-                Map.of("status", "ACKNOWLEDGED"));
-        pushToSubscribers(alert);
-        return Optional.of(alert);
+        return transitionAlertStatus(id, "ACKNOWLEDGED", "ACKNOWLEDGE", operator);
     }
 
+    @Transactional
+    public Optional<AlertIncident> escalateAlert(String id, String operator) {
+        return transitionAlertStatus(id, "ESCALATED", "ESCALATE", operator);
+    }
+
+    @Transactional
     public Optional<AlertIncident> resolveAlert(String id, String operator) {
+        return transitionAlertStatus(id, "RESOLVED", "RESOLVE", operator);
+    }
+
+    private Optional<AlertIncident> transitionAlertStatus(String id, String targetStatus, String auditAction, String operator) {
         Optional<AlertIncident> alertOpt = getById(id);
         if (alertOpt.isEmpty()) return Optional.empty();
         AlertIncident alert = alertOpt.get();
-        alert.setStatus("RESOLVED");
+        alert.setStatus(targetStatus);
 
         if (alertRepository != null) {
-            try {
-                alert = alertRepository.save(alert);
-            } catch (Exception ignored) {
-                fallbackAlerts.put(id, alert);
-            }
+            alert = alertRepository.save(alert);
         } else {
             fallbackAlerts.put(id, alert);
         }
 
-        auditService.log(operator != null ? operator : "operator", "RESOLVE", "ALERT", id,
-                Map.of("status", "RESOLVED"));
+        auditService.log(operator != null ? operator : "operator", auditAction, "ALERT", id,
+                Map.of("status", targetStatus));
         pushToSubscribers(alert);
         return Optional.of(alert);
     }
 
     public SseEmitter subscribe() {
-        SseEmitter emitter = new SseEmitter(180_000L); // 3 minutes timeout
+        SseEmitter emitter = new SseEmitter(180_000L);
         emitters.add(emitter);
 
         emitter.onCompletion(() -> emitters.remove(emitter));
@@ -184,11 +171,10 @@ public class AlertService {
         emitters.removeAll(deadEmitters);
     }
 
+    @Transactional
     public void clear() {
         if (alertRepository != null) {
-            try {
-                alertRepository.deleteAll();
-            } catch (Exception ignored) {}
+            alertRepository.deleteAll();
         }
         fallbackAlerts.clear();
     }

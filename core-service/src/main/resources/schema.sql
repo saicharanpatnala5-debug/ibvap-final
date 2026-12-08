@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS cameras (
     status VARCHAR(32) DEFAULT 'ONLINE', -- ONLINE, OFFLINE, ALERT
     fps DOUBLE PRECISION DEFAULT 30.0,
     resolution VARCHAR(32) DEFAULT '1920x1080',
+    is_test_fixture BOOLEAN DEFAULT FALSE,
+    archived BOOLEAN DEFAULT FALSE,
+    source_origin VARCHAR(64),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -53,6 +56,7 @@ CREATE TABLE IF NOT EXISTS vehicle_records (
     camera_name VARCHAR(128),
     track_id BIGINT,
     timestamp_in_source DOUBLE PRECISION,
+    analysis_id VARCHAR(64),
     plate_crop_base64 TEXT,
     vehicle_crop_base64 TEXT,
     recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -62,6 +66,29 @@ CREATE TABLE IF NOT EXISTS vehicle_records (
 );
 CREATE INDEX IF NOT EXISTS idx_vehicle_norm_plate ON vehicle_records(normalized_plate);
 CREATE INDEX IF NOT EXISTS idx_vehicle_recorded_at ON vehicle_records(recorded_at DESC);
+
+-- 4b. Authoritative Video Analysis Runs
+CREATE TABLE IF NOT EXISTS analysis_runs (
+    analysis_id VARCHAR(64) PRIMARY KEY,
+    camera_id VARCHAR(64) NOT NULL,
+    camera_name VARCHAR(255),
+    clip_hash VARCHAR(128) NOT NULL,
+    clip_name VARCHAR(255),
+    pipeline_version VARCHAR(64) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE,
+    completed_at TIMESTAMP WITH TIME ZONE,
+    total_vehicles INT NOT NULL DEFAULT 0,
+    total_pedestrians INT NOT NULL DEFAULT 0,
+    moving_count INT NOT NULL DEFAULT 0,
+    stationary_count INT NOT NULL DEFAULT 0,
+    class_breakdown_json TEXT,
+    plate_observations_json TEXT,
+    event_summary_json TEXT,
+    zone_summary_json TEXT,
+    timing_metrics_json TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_analysis_runs_cam_clip_ver ON analysis_runs(camera_id, clip_hash, pipeline_version);
 
 -- 5. Incidents (Fused Event Story, PRD Section 6)
 CREATE TABLE IF NOT EXISTS incidents (

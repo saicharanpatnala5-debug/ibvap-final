@@ -30,6 +30,32 @@ public class DatabaseConfig {
     @Value("${spring.datasource.password:ibvap_secret}")
     private String password;
 
+    @Value("${ibvap.db.allow-h2-fallback:false}")
+    private boolean allowH2Fallback;
+
+    public static boolean isProtectedDevDatabase(String jdbcUrl) {
+        if (jdbcUrl == null) {
+            return false;
+        }
+        String lower = jdbcUrl.trim().toLowerCase();
+        if (!lower.startsWith("jdbc:postgresql://")) {
+            return false;
+        }
+        int schemeEnd = lower.indexOf("://") + 3;
+        int slash = lower.indexOf('/', schemeEnd);
+        if (slash < 0 || slash + 1 >= lower.length()) {
+            return false;
+        }
+        String dbAndParams = lower.substring(slash + 1);
+        int qIdx = dbAndParams.indexOf('?');
+        String dbName = (qIdx >= 0 ? dbAndParams.substring(0, qIdx) : dbAndParams).trim();
+        return "ibvap".equals(dbName);
+    }
+
+    public static boolean isProtectedDevDatabase() {
+        return isProtectedDevDatabase(ACTIVE_DATABASE_URL);
+    }
+
     @Bean
     @Primary
     public DataSource dataSource() {
@@ -76,6 +102,13 @@ public class DatabaseConfig {
             config.setPassword(password);
             config.setMaximumPoolSize(10);
         } else {
+            if (!allowH2Fallback) {
+                ACTIVE_DATABASE_ENGINE = "UNAVAILABLE";
+                ACTIVE_DATABASE_URL = configuredUrl;
+                throw new IllegalStateException(
+                        "PostgreSQL is unreachable at " + configuredUrl + " (ibvap.db.allow-h2-fallback=false; silent H2 fallback is disabled). Start PostgreSQL with `docker compose up -d postgres` and retry."
+                );
+            }
             new File("./data").mkdirs();
             String fileH2 = "jdbc:h2:file:./data/ibvap;DB_CLOSE_DELAY=-1;AUTO_SERVER=TRUE;MODE=PostgreSQL";
             ACTIVE_DATABASE_ENGINE = "H2_FILE_FALLBACK";

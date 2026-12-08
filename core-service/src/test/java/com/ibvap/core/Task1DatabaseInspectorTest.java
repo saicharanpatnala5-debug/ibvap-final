@@ -10,9 +10,9 @@ import org.springframework.boot.test.context.SpringBootTest;
 import java.util.List;
 
 @SpringBootTest(properties = {
-    "spring.datasource.url=jdbc:h2:file:./data/ibvap;DB_CLOSE_DELAY=-1;AUTO_SERVER=TRUE;MODE=PostgreSQL",
-    "spring.datasource.username=ibvap",
-    "spring.datasource.password=ibvap_secret"
+    "spring.datasource.url=jdbc:h2:mem:inspector_test;DB_CLOSE_DELAY=-1;MODE=PostgreSQL",
+    "spring.datasource.username=sa",
+    "spring.datasource.password="
 })
 public class Task1DatabaseInspectorTest {
 

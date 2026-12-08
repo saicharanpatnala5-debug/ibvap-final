@@ -17,9 +17,11 @@ public class VehicleController {
         this.vehicleService = vehicleService;
     }
 
-    @GetMapping
-    public ResponseEntity<List<VehicleRecord>> getObservedVehicles() {
-        return ResponseEntity.ok(vehicleService.getAllObserved());
+    @GetMapping({"", "/records"})
+    public ResponseEntity<List<VehicleRecord>> getObservedVehicles(
+            @RequestParam(required = false) String cameraId,
+            @RequestParam(required = false) String analysisId) {
+        return ResponseEntity.ok(vehicleService.getObserved(cameraId, analysisId));
     }
 
     @GetMapping("/{plate}")
@@ -29,9 +31,12 @@ public class VehicleController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    @PostMapping
+    @PostMapping({"", "/records"})
     public ResponseEntity<VehicleRecord> recordObservation(@RequestBody VehicleRecord observation) {
         VehicleRecord recorded = vehicleService.recordObservation(observation);
+        if (recorded == null) {
+            return ResponseEntity.badRequest().build();
+        }
         return ResponseEntity.ok(recorded);
     }
 

@@ -1,5 +1,7 @@
 package com.ibvap.core.model;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.ibvap.core.config.JpaConverters;
 import jakarta.persistence.*;
 import java.util.ArrayList;
@@ -12,7 +14,7 @@ public class VirtualZone {
     private String id;
     private String cameraId;
     private String name;
-    private String type; // RESTRICTED, WARNING, ENTRY, BUFFER
+    private String type; // RESTRICTED, WARNING, ENTRY, BUFFER, polygon, line
 
     @Convert(converter = JpaConverters.Point2DListConverter.class)
     @Column(columnDefinition = "TEXT")
@@ -20,6 +22,13 @@ public class VirtualZone {
 
     private String color;
     private boolean active;
+    private String direction;
+
+    @Convert(converter = JpaConverters.StringListConverter.class)
+    @Column(columnDefinition = "TEXT")
+    private List<String> alertOnClasses = new ArrayList<>();
+
+    private Double dwellThresholdSec;
 
     public static class Point2D {
         private double x;
@@ -42,6 +51,7 @@ public class VirtualZone {
         this.active = true;
         this.color = "#EF4444";
         this.type = "RESTRICTED";
+        this.direction = "any";
     }
 
     public VirtualZone(String id, String cameraId, String name, String type, List<Point2D> polygon) {
@@ -69,13 +79,46 @@ public class VirtualZone {
         return polygon != null ? polygon : new ArrayList<>();
     }
 
+    @JsonAlias({"points", "polygon"})
     public void setPolygon(List<Point2D> polygon) {
         this.polygon = polygon != null ? new ArrayList<>(polygon) : new ArrayList<>();
+    }
+
+    @JsonProperty("points")
+    public List<Point2D> getPoints() {
+        return getPolygon();
+    }
+
+    public void setPoints(List<Point2D> points) {
+        if (points != null) {
+            this.polygon = new ArrayList<>(points);
+        }
     }
 
     public String getColor() { return color; }
     public void setColor(String color) { this.color = color; }
 
     public boolean isActive() { return active; }
+
+    @JsonAlias({"enabled", "active"})
     public void setActive(boolean active) { this.active = active; }
+
+    @JsonProperty("enabled")
+    public boolean isEnabled() { return active; }
+
+    public void setEnabled(boolean enabled) { this.active = enabled; }
+
+    public String getDirection() { return direction; }
+    public void setDirection(String direction) { this.direction = direction; }
+
+    public List<String> getAlertOnClasses() {
+        return alertOnClasses != null ? alertOnClasses : new ArrayList<>();
+    }
+
+    public void setAlertOnClasses(List<String> alertOnClasses) {
+        this.alertOnClasses = alertOnClasses != null ? new ArrayList<>(alertOnClasses) : new ArrayList<>();
+    }
+
+    public Double getDwellThresholdSec() { return dwellThresholdSec; }
+    public void setDwellThresholdSec(Double dwellThresholdSec) { this.dwellThresholdSec = dwellThresholdSec; }
 }

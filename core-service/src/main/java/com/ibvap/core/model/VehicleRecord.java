@@ -37,6 +37,8 @@ public class VehicleRecord {
 
     private String schemaVersion = "v8.0.0";
     private String runId = "r8-release-20261115";
+    @Column(name = "analysis_id", length = 64)
+    private String analysisId;
 
     public VehicleRecord() {
         this.id = UUID.randomUUID().toString();
@@ -126,4 +128,7 @@ public class VehicleRecord {
 
     public String getRunId() { return runId; }
     public void setRunId(String runId) { this.runId = runId; }
+
+    public String getAnalysisId() { return analysisId; }
+    public void setAnalysisId(String analysisId) { this.analysisId = analysisId; }
 }

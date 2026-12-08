@@ -25,8 +25,8 @@ public class VehicleRegistryService {
     // In-memory fallback
     private final Map<String, VehicleRecord> fallbackObserved = new ConcurrentHashMap<>();
 
-    // Standard Indian vehicle plate regex: e.g. DL01AB1234 or HR26DK8337 or MH12DE1433
-    private static final Pattern VALID_IN_PLATE = Pattern.compile("^[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4}$");
+    // Complete Indian vehicle plate regex (3-4 trailing digits per MoRTH/CMVR automated confirmation) + Bharat (BH) format
+    private static final Pattern VALID_IN_PLATE = Pattern.compile("^(?:[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{3,4}|[0-9]{2}BH[0-9]{4}[A-Z]{1,2})$");
 
     @Autowired(required = false)
     public VehicleRegistryService(VehicleRecordRepository vehicleRepository, AuditService auditService) {
@@ -44,15 +44,32 @@ public class VehicleRegistryService {
     }
 
     public List<VehicleRecord> getAllObserved() {
+        return getObserved(null, null);
+    }
+
+    public List<VehicleRecord> getObserved(String cameraId, String analysisId) {
+        String camFilter = (cameraId != null && !cameraId.isBlank()) ? cameraId.trim() : null;
+        String runFilter = (analysisId != null && !analysisId.isBlank()) ? analysisId.trim() : null;
+
+        List<VehicleRecord> source;
         if (vehicleRepository != null) {
-            try {
-                return vehicleRepository.findAllByOrderByRecordedAtDesc().stream()
-                        .filter(v -> CURRENT_SCHEMA_VERSION.equals(v.getSchemaVersion()))
-                        .collect(Collectors.toList());
-            } catch (Exception ignored) {}
+            if (camFilter != null && runFilter != null) {
+                source = vehicleRepository.findByCameraIdAndAnalysisIdOrderByRecordedAtDesc(camFilter, runFilter);
+            } else if (camFilter != null) {
+                source = vehicleRepository.findByCameraIdOrderByRecordedAtDesc(camFilter);
+            } else if (runFilter != null) {
+                source = vehicleRepository.findByAnalysisIdOrderByRecordedAtDesc(runFilter);
+            } else {
+                source = vehicleRepository.findAllByOrderByRecordedAtDesc();
+            }
+        } else {
+            source = new ArrayList<>(fallbackObserved.values());
         }
-        return fallbackObserved.values().stream()
+
+        return source.stream()
                 .filter(v -> CURRENT_SCHEMA_VERSION.equals(v.getSchemaVersion()))
+                .filter(v -> camFilter == null || camFilter.equals(v.getCameraId()))
+                .filter(v -> runFilter == null || runFilter.equals(v.getAnalysisId()))
                 .collect(Collectors.toList());
     }
 
@@ -116,11 +133,18 @@ public class VehicleRegistryService {
         observation.setRecordedAt(Instant.now());
 
         if (vehicleRepository != null) {
-            try {
-                observation = vehicleRepository.save(observation);
-            } catch (Exception ignored) {
-                fallbackObserved.put(norm.isEmpty() ? "UNREADABLE-" + UUID.randomUUID() : norm, observation);
+            if (observation.getCameraId() != null && observation.getAnalysisId() != null && !norm.isEmpty()) {
+                List<VehicleRecord> existingForRun = vehicleRepository.findByCameraIdAndAnalysisIdOrderByRecordedAtDesc(
+                        observation.getCameraId(), observation.getAnalysisId()
+                );
+                for (VehicleRecord existing : existingForRun) {
+                    if (norm.equals(existing.getNormalizedPlate())) {
+                        observation.setId(existing.getId());
+                        break;
+                    }
+                }
             }
+            observation = vehicleRepository.save(observation);
         } else {
             fallbackObserved.put(norm.isEmpty() ? "UNREADABLE-" + UUID.randomUUID() : norm, observation);
         }
@@ -159,12 +183,7 @@ public class VehicleRegistryService {
         }
 
         if (vehicleRepository != null) {
-            try {
-                existing = vehicleRepository.save(existing);
-            } catch (Exception ignored) {
-                fallbackObserved.remove(oldNorm);
-                fallbackObserved.put(newNorm, existing);
-            }
+            existing = vehicleRepository.save(existing);
         } else {
             fallbackObserved.remove(oldNorm);
             fallbackObserved.put(newNorm, existing);

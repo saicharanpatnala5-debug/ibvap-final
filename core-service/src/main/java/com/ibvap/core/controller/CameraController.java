@@ -56,6 +56,17 @@ public class CameraController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
+    @PostMapping("/{id}/archive")
+    public ResponseEntity<Camera> archiveCamera(
+            @PathVariable String id,
+            @RequestBody(required = false) java.util.Map<String, Object> body
+    ) {
+        boolean archived = body == null || !Boolean.FALSE.equals(body.get("archived"));
+        return cameraService.archiveCamera(id, archived)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
+    }
+
     @DeleteMapping("/{id}")
     public ResponseEntity<Void> deleteCamera(@PathVariable String id) {
         if (cameraService.deleteCamera(id)) {

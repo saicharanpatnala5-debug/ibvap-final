@@ -13,6 +13,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -39,19 +40,24 @@ public class EventController {
 
     @PostMapping
     public ResponseEntity<Map<String, Object>> ingestEvent(@RequestBody Map<String, Object> eventMap) {
-        String cameraId = (String) eventMap.getOrDefault("cameraId", "sim-cam");
-        String cameraName = (String) eventMap.getOrDefault("cameraName", "Simulated Camera");
-        String eventType = (String) eventMap.getOrDefault("eventType", "TELEMETRY");
+        String cameraId = String.valueOf(eventMap.getOrDefault("cameraId", "sim-cam"));
+        String cameraName = String.valueOf(eventMap.getOrDefault("cameraName", cameraId));
+        String eventType = String.valueOf(eventMap.getOrDefault("eventType", "TELEMETRY"));
+        String evLower = eventType.toLowerCase();
 
         @SuppressWarnings("unchecked")
         Map<String, Object> entity = (Map<String, Object>) eventMap.get("entity");
 
         Event event = new Event();
-        event.setId(UUID.randomUUID().toString());
+        Object rawId = eventMap.get("id");
+        event.setId(rawId != null && !String.valueOf(rawId).isBlank() ? String.valueOf(rawId) : UUID.randomUUID().toString());
         event.setCameraId(cameraId);
         event.setCameraName(cameraName);
         event.setEventType(eventType);
         event.setTimestamp(Instant.now());
+
+        String objClass = "object";
+        Long trackId = null;
 
         if (entity != null) {
             String plate = (String) entity.get("anprPlate");
@@ -63,45 +69,78 @@ public class EventController {
                 obs.setConfidence(0.90);
                 vehicleService.recordObservation(obs);
             }
-
-            String objClass = (String) entity.getOrDefault("class", "object");
-            event.setObjectClass(objClass);
-
+            objClass = String.valueOf(entity.getOrDefault("class", "object"));
             Object trackIdObj = entity.get("trackId");
             if (trackIdObj instanceof Number) {
-                event.setTrackId(((Number) trackIdObj).longValue());
+                trackId = ((Number) trackIdObj).longValue();
             }
-
             try {
                 event.setDetailsJson(MAPPER.writeValueAsString(entity));
             } catch (Exception ignored) {}
+        } else {
+            // Support direct AI-Service ZoneEvent payloads ({ zoneId, zoneName, eventType, objectId, objectClass, riskScore, details })
+            if (eventMap.get("objectClass") != null) {
+                objClass = String.valueOf(eventMap.get("objectClass"));
+            }
+            Object objectIdObj = eventMap.get("objectId");
+            if (objectIdObj instanceof Number) {
+                trackId = ((Number) objectIdObj).longValue();
+            }
+            try {
+                event.setDetailsJson(MAPPER.writeValueAsString(eventMap));
+            } catch (Exception ignored) {}
+        }
 
-            boolean isBreachOrIntrusion = eventType.toLowerCase().contains("breach") ||
-                    eventType.toLowerCase().contains("intrusion") ||
-                    eventType.toLowerCase().contains("loiter");
+        event.setObjectClass(objClass);
+        if (trackId != null) {
+            event.setTrackId(trackId);
+        }
 
-            if (isBreachOrIntrusion) {
-                AlertIncident alert = new AlertIncident(
-                        null,
-                        cameraId,
-                        cameraName,
-                        "HIGH",
-                        eventType.toUpperCase(),
-                        "Entity " + objClass + " triggered " + eventType + " on " + cameraName
-                );
-                alertService.createAlert(alert);
+        boolean shouldTriggerAlert = evLower.contains("breach")
+                || evLower.contains("intrusion")
+                || evLower.contains("loiter")
+                || evLower.equals("entry")
+                || evLower.equals("zone_entry")
+                || evLower.equals("wrong_direction")
+                || evLower.equals("watchlist_plate");
 
-                if (incidentService != null) {
-                    incidentService.fuseEvent(event);
-                }
+        if (shouldTriggerAlert) {
+            Object riskObj = eventMap.get("riskScore");
+            double riskScore = riskObj instanceof Number ? ((Number) riskObj).doubleValue() : 75.0;
+            String severity = riskScore >= 80 ? "CRITICAL" : (riskScore >= 60 ? "HIGH" : "MEDIUM");
+            String desc = eventMap.get("details") != null
+                    ? String.valueOf(eventMap.get("details"))
+                    : ("Entity " + objClass + " triggered " + eventType + " on " + cameraName);
+
+            AlertIncident alert = new AlertIncident(
+                    event.getId(),
+                    cameraId,
+                    cameraName,
+                    severity,
+                    eventType.toUpperCase(),
+                    desc
+            );
+            Map<String, Object> meta = new HashMap<>();
+            if (eventMap.get("zoneId") != null) meta.put("zoneId", eventMap.get("zoneId"));
+            if (eventMap.get("zoneName") != null) meta.put("zoneName", eventMap.get("zoneName"));
+            if (trackId != null) meta.put("objectId", trackId);
+            meta.put("objectClass", objClass);
+            meta.put("riskScore", riskScore);
+            alert.setMetadata(meta);
+            alertService.createAlert(alert);
+
+            if (incidentService != null) {
+                incidentService.fuseEvent(event);
             }
         }
 
-        auditService.log("simulator", "INGEST_EVENT", "CAMERA", cameraId, Map.of("eventType", eventType));
+        auditService.log("system", "INGEST_EVENT", "CAMERA", cameraId, Map.of("eventType", eventType, "objectClass", objClass));
 
         return ResponseEntity.ok(Map.of(
                 "status", "ingested",
                 "cameraId", cameraId,
+                "eventType", eventType,
+                "alertCreated", shouldTriggerAlert,
                 "timestamp", System.currentTimeMillis()
         ));
     }

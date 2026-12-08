@@ -32,9 +32,7 @@ public class IncidentService {
 
     public List<Incident> getAll() {
         if (incidentRepository != null) {
-            try {
-                return incidentRepository.findAllByOrderByStartedAtDesc();
-            } catch (Exception ignored) {}
+            return incidentRepository.findAllByOrderByStartedAtDesc();
         }
         return fallbackIncidents.values().stream()
                 .sorted(Comparator.comparing(Incident::getStartedAt).reversed())
@@ -43,9 +41,7 @@ public class IncidentService {
 
     public List<Incident> getByStatus(String status) {
         if (incidentRepository != null) {
-            try {
-                return incidentRepository.findByStatusOrderByStartedAtDesc(status);
-            } catch (Exception ignored) {}
+            return incidentRepository.findByStatusOrderByStartedAtDesc(status);
         }
         return fallbackIncidents.values().stream()
                 .filter(i -> status == null || status.equalsIgnoreCase(i.getStatus()))
@@ -55,18 +51,14 @@ public class IncidentService {
 
     public Optional<Incident> getById(String id) {
         if (incidentRepository != null) {
-            try {
-                return incidentRepository.findById(id);
-            } catch (Exception ignored) {}
+            return incidentRepository.findById(id);
         }
         return Optional.ofNullable(fallbackIncidents.get(id));
     }
 
     public List<Event> getEventsForIncident(String incidentId) {
         if (eventRepository != null) {
-            try {
-                return eventRepository.findByIncidentIdOrderByTimestampAsc(incidentId);
-            } catch (Exception ignored) {}
+            return eventRepository.findByIncidentIdOrderByTimestampAsc(incidentId);
         }
         return Collections.emptyList();
     }
@@ -83,11 +75,7 @@ public class IncidentService {
         }
 
         if (incidentRepository != null) {
-            try {
-                incident = incidentRepository.save(incident);
-            } catch (Exception ignored) {
-                fallbackIncidents.put(incident.getId(), incident);
-            }
+            incident = incidentRepository.save(incident);
         } else {
             fallbackIncidents.put(incident.getId(), incident);
         }
@@ -109,11 +97,7 @@ public class IncidentService {
         incident.setAcknowledgedAt(Instant.now());
 
         if (incidentRepository != null) {
-            try {
-                incident = incidentRepository.save(incident);
-            } catch (Exception ignored) {
-                fallbackIncidents.put(id, incident);
-            }
+            incident = incidentRepository.save(incident);
         } else {
             fallbackIncidents.put(id, incident);
         }
@@ -136,11 +120,7 @@ public class IncidentService {
         }
 
         if (incidentRepository != null) {
-            try {
-                incident = incidentRepository.save(incident);
-            } catch (Exception ignored) {
-                fallbackIncidents.put(id, incident);
-            }
+            incident = incidentRepository.save(incident);
         } else {
             fallbackIncidents.put(id, incident);
         }
@@ -163,11 +143,7 @@ public class IncidentService {
         }
 
         if (incidentRepository != null) {
-            try {
-                incident = incidentRepository.save(incident);
-            } catch (Exception ignored) {
-                fallbackIncidents.put(id, incident);
-            }
+            incident = incidentRepository.save(incident);
         } else {
             fallbackIncidents.put(id, incident);
         }
@@ -184,9 +160,7 @@ public class IncidentService {
     public Incident fuseEvent(Event event) {
         Event effectiveEvent = event;
         if (eventRepository != null) {
-            try {
-                effectiveEvent = eventRepository.save(event);
-            } catch (Exception ignored) {}
+            effectiveEvent = eventRepository.save(event);
         }
         final Event finalEvent = effectiveEvent;
 
@@ -223,9 +197,7 @@ public class IncidentService {
             }
 
             if (incidentRepository != null) {
-                try {
-                    target = incidentRepository.save(target);
-                } catch (Exception ignored) {}
+                target = incidentRepository.save(target);
             }
             return target;
         }
@@ -246,14 +218,10 @@ public class IncidentService {
 
     public void clear() {
         if (eventRepository != null) {
-            try {
-                eventRepository.deleteAll();
-            } catch (Exception ignored) {}
+            eventRepository.deleteAll();
         }
         if (incidentRepository != null) {
-            try {
-                incidentRepository.deleteAll();
-            } catch (Exception ignored) {}
+            incidentRepository.deleteAll();
         }
         fallbackIncidents.clear();
     }

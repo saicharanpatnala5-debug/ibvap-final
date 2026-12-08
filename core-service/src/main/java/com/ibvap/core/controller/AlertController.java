@@ -39,7 +39,7 @@ public class AlertController {
         return ResponseEntity.ok(created);
     }
 
-    @PutMapping("/{id}/acknowledge")
+    @RequestMapping(value = "/{id}/acknowledge", method = {RequestMethod.PUT, RequestMethod.POST})
     public ResponseEntity<AlertIncident> acknowledgeAlert(
             @PathVariable String id,
             @RequestParam(required = false, defaultValue = "operator") String operator) {
@@ -48,7 +48,16 @@ public class AlertController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    @PutMapping("/{id}/resolve")
+    @RequestMapping(value = "/{id}/escalate", method = {RequestMethod.PUT, RequestMethod.POST})
+    public ResponseEntity<AlertIncident> escalateAlert(
+            @PathVariable String id,
+            @RequestParam(required = false, defaultValue = "operator") String operator) {
+        return alertService.escalateAlert(id, operator)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @RequestMapping(value = {"/{id}/resolve", "/{id}/close"}, method = {RequestMethod.PUT, RequestMethod.POST})
     public ResponseEntity<AlertIncident> resolveAlert(
             @PathVariable String id,
             @RequestParam(required = false, defaultValue = "operator") String operator) {

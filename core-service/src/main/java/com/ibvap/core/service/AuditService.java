@@ -32,11 +32,7 @@ public class AuditService {
         entry.setTimestamp(Instant.now());
 
         if (auditEntryRepository != null) {
-            try {
-                return auditEntryRepository.save(entry);
-            } catch (Exception e) {
-                // fallback to in-memory if transient DB glitch
-            }
+            return auditEntryRepository.save(entry);
         }
 
         fallbackAuditLogs.addFirst(entry);
@@ -49,11 +45,7 @@ public class AuditService {
     public List<AuditEntry> getAll(int limit) {
         int effLimit = limit > 0 ? limit : 100;
         if (auditEntryRepository != null) {
-            try {
-                return auditEntryRepository.findAllByOrderByTimestampDesc(PageRequest.of(0, effLimit));
-            } catch (Exception e) {
-                // fallback
-            }
+            return auditEntryRepository.findAllByOrderByTimestampDesc(PageRequest.of(0, effLimit));
         }
         return fallbackAuditLogs.stream().limit(effLimit).collect(Collectors.toList());
     }
@@ -61,11 +53,7 @@ public class AuditService {
     public List<AuditEntry> getByTargetType(String targetType, int limit) {
         int effLimit = limit > 0 ? limit : 100;
         if (auditEntryRepository != null && targetType != null) {
-            try {
-                return auditEntryRepository.findByTargetTypeOrderByTimestampDesc(targetType, PageRequest.of(0, effLimit));
-            } catch (Exception e) {
-                // fallback
-            }
+            return auditEntryRepository.findByTargetTypeOrderByTimestampDesc(targetType, PageRequest.of(0, effLimit));
         }
         return fallbackAuditLogs.stream()
                 .filter(e -> targetType == null || targetType.equalsIgnoreCase(e.getTargetType()))
@@ -75,9 +63,7 @@ public class AuditService {
 
     public void clear() {
         if (auditEntryRepository != null) {
-            try {
-                auditEntryRepository.deleteAll();
-            } catch (Exception ignored) {}
+            auditEntryRepository.deleteAll();
         }
         fallbackAuditLogs.clear();
     }

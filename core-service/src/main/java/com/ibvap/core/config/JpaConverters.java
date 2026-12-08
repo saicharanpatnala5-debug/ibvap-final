@@ -82,4 +82,27 @@ public class JpaConverters {
             }
         }
     }
+
+    @Converter
+    public static class JsonListMapConverter implements AttributeConverter<List<Map<String, Object>>, String> {
+        @Override
+        public String convertToDatabaseColumn(List<Map<String, Object>> attribute) {
+            if (attribute == null || attribute.isEmpty()) return "[]";
+            try {
+                return MAPPER.writeValueAsString(attribute);
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        @Override
+        public List<Map<String, Object>> convertToEntityAttribute(String dbData) {
+            if (dbData == null || dbData.isBlank()) return new ArrayList<>();
+            try {
+                return MAPPER.readValue(dbData, new TypeReference<List<Map<String, Object>>>() {});
+            } catch (Exception e) {
+                return new ArrayList<>();
+            }
+        }
+    }
 }

@@ -2,6 +2,8 @@ package com.ibvap.core.service;
 
 import com.ibvap.core.model.Camera;
 import com.ibvap.core.repository.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -12,12 +14,14 @@ import java.util.regex.Pattern;
 
 @Service
 public class CameraService {
+    private static final Logger log = LoggerFactory.getLogger(CameraService.class);
     private final CameraRepository cameraRepository;
     private final VirtualZoneRepository zoneRepository;
     private final AlertIncidentRepository alertRepository;
     private final IncidentRepository incidentRepository;
     private final EventRepository eventRepository;
     private final VehicleRecordRepository vehicleRepository;
+    private final AnalysisRunService analysisRunService;
     private final AuditService auditService;
     private final Map<String, Camera> fallbackCameras = new ConcurrentHashMap<>();
 
@@ -33,6 +37,7 @@ public class CameraService {
                          IncidentRepository incidentRepository,
                          EventRepository eventRepository,
                          VehicleRecordRepository vehicleRepository,
+                         AnalysisRunService analysisRunService,
                          AuditService auditService) {
         this.cameraRepository = cameraRepository;
         this.zoneRepository = zoneRepository;
@@ -40,15 +45,26 @@ public class CameraService {
         this.incidentRepository = incidentRepository;
         this.eventRepository = eventRepository;
         this.vehicleRepository = vehicleRepository;
+        this.analysisRunService = analysisRunService;
         this.auditService = auditService;
     }
 
+    public CameraService(CameraRepository cameraRepository,
+                         VirtualZoneRepository zoneRepository,
+                         AlertIncidentRepository alertRepository,
+                         IncidentRepository incidentRepository,
+                         EventRepository eventRepository,
+                         VehicleRecordRepository vehicleRepository,
+                         AuditService auditService) {
+        this(cameraRepository, zoneRepository, alertRepository, incidentRepository, eventRepository, vehicleRepository, null, auditService);
+    }
+
     public CameraService(CameraRepository cameraRepository, AuditService auditService) {
-        this(cameraRepository, null, null, null, null, null, auditService);
+        this(cameraRepository, null, null, null, null, null, null, auditService);
     }
 
     public CameraService(AuditService auditService) {
-        this(null, null, null, null, null, null, auditService);
+        this(null, null, null, null, null, null, null, auditService);
     }
 
     public static String cleanCameraName(String rawName, int index) {
@@ -65,21 +81,24 @@ public class CameraService {
     }
 
     public List<Camera> getAll() {
+        List<Camera> result;
         if (cameraRepository != null) {
-            try {
-                return cameraRepository.findAll();
-            } catch (Exception ignored) {}
+            result = cameraRepository.findAll();
+        } else {
+            result = new ArrayList<>(fallbackCameras.values());
         }
-        return new ArrayList<>(fallbackCameras.values());
+        result.forEach(CameraProvenanceClassifier::enrich);
+        return result;
     }
 
     public Optional<Camera> getById(String id) {
         if (cameraRepository != null) {
-            try {
-                return cameraRepository.findById(id);
-            } catch (Exception ignored) {}
+            Optional<Camera> found = cameraRepository.findById(id);
+            found.ifPresent(CameraProvenanceClassifier::enrich);
+            return found;
         }
-        return Optional.ofNullable(fallbackCameras.get(id));
+        Camera fallback = fallbackCameras.get(id);
+        return Optional.ofNullable(CameraProvenanceClassifier.enrich(fallback));
     }
 
     public Camera addCamera(Camera camera) {
@@ -92,13 +111,10 @@ public class CameraService {
         if (camera.getCreatedAt() == null) {
             camera.setCreatedAt(Instant.now());
         }
+        CameraProvenanceClassifier.enrich(camera);
 
         if (cameraRepository != null) {
-            try {
-                camera = cameraRepository.save(camera);
-            } catch (Exception ignored) {
-                fallbackCameras.put(camera.getId(), camera);
-            }
+            camera = cameraRepository.save(camera);
         } else {
             fallbackCameras.put(camera.getId(), camera);
         }
@@ -120,18 +136,47 @@ public class CameraService {
         if (updated.getStatus() != null) existing.setStatus(updated.getStatus());
         if (updated.getFps() > 0) existing.setFps(updated.getFps());
         if (updated.getResolution() != null) existing.setResolution(updated.getResolution());
+        if (updated.getSourceOrigin() != null) existing.setSourceOrigin(updated.getSourceOrigin());
+        if (updated.isArchived() != existing.isArchived()) existing.setArchived(updated.isArchived());
+        if (updated.isTestFixture()) existing.setTestFixture(true);
+        CameraProvenanceClassifier.enrich(existing);
 
         if (cameraRepository != null) {
-            try {
-                existing = cameraRepository.save(existing);
-            } catch (Exception ignored) {
-                fallbackCameras.put(id, existing);
-            }
+            existing = cameraRepository.save(existing);
         } else {
             fallbackCameras.put(id, existing);
         }
 
         auditService.log("operator", "UPDATE", "CAMERA", id, Map.of("name", existing.getName(), "status", existing.getStatus()));
+        return Optional.of(existing);
+    }
+
+    /**
+     * Archives or restores a camera feed in the active workspace without deleting
+     * the camera record or any of its historical analysis_runs, vehicle_records, or alerts.
+     */
+    public Optional<Camera> archiveCamera(String id, boolean archived) {
+        Optional<Camera> existingOpt = getById(id);
+        if (existingOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        Camera existing = existingOpt.get();
+        existing.setArchived(archived);
+        CameraProvenanceClassifier.enrich(existing);
+
+        if (cameraRepository != null) {
+            existing = cameraRepository.save(existing);
+        } else {
+            fallbackCameras.put(id, existing);
+        }
+
+        auditService.log(
+                "operator",
+                archived ? "ARCHIVE" : "RESTORE",
+                "CAMERA",
+                id,
+                Map.of("name", existing.getName(), "archived", archived)
+        );
         return Optional.of(existing);
     }
 
@@ -164,13 +209,14 @@ public class CameraService {
                     vehicleRepository.deleteAll(vehicleRepository.findByCameraId(id));
                 } catch (Exception ignored) {}
             }
+            if (analysisRunService != null) {
+                try {
+                    analysisRunService.handleCameraDeleted(id);
+                } catch (Exception ignored) {}
+            }
 
             if (cameraRepository != null) {
-                try {
-                    cameraRepository.deleteById(id);
-                } catch (Exception ignored) {
-                    fallbackCameras.remove(id);
-                }
+                cameraRepository.deleteById(id);
             } else {
                 fallbackCameras.remove(id);
             }
@@ -182,9 +228,7 @@ public class CameraService {
 
     public void clear() {
         if (cameraRepository != null) {
-            try {
-                cameraRepository.deleteAll();
-            } catch (Exception ignored) {}
+            cameraRepository.deleteAll();
         }
         fallbackCameras.clear();
     }

@@ -11,6 +11,9 @@ import java.util.Optional;
 public interface VehicleRecordRepository extends JpaRepository<VehicleRecord, String> {
     List<VehicleRecord> findByNormalizedPlate(String normalizedPlate);
     List<VehicleRecord> findByCameraId(String cameraId);
+    List<VehicleRecord> findByCameraIdOrderByRecordedAtDesc(String cameraId);
+    List<VehicleRecord> findByAnalysisIdOrderByRecordedAtDesc(String analysisId);
+    List<VehicleRecord> findByCameraIdAndAnalysisIdOrderByRecordedAtDesc(String cameraId, String analysisId);
     List<VehicleRecord> findAllByOrderByRecordedAtDesc();
     Optional<VehicleRecord> findTopByNormalizedPlateOrderByRecordedAtDesc(String normalizedPlate);
 }
