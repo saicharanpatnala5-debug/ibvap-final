@@ -72,7 +72,7 @@ ${report.evidenceTimestamps.map((ev) => `- [${ev.formattedTime}] ${ev.label}: ${
     window.print();
   };
 
-  const highestRisk = Math.max(...report.anomalies.map((a) => a.riskScore), 50);
+  const highestRisk = Math.max(...report.anomalies.map((a) => a.riskScore), 0);
 
   return (
     <div

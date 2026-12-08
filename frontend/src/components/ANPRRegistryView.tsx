@@ -27,7 +27,13 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { PlateRegistryRecord, CameraFeedItem, PlateStatus, ImageANPRPlateItem } from '../types';
-import { detectPlatesFromImage } from '../services/anprEngine';
+import {
+  detectPlatesFromImage,
+  evaluateAnprDisplayDecision,
+  isIncompletePlateCandidate,
+  isPlaceholderOrGarbledOcr,
+} from '../services/anprEngine';
+import { entityStore } from '../services/entityStore';
 
 interface ANPRRegistryViewProps {
   records: PlateRegistryRecord[];
@@ -296,7 +302,7 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
 
   // Filtering
   const filteredRecords = useMemo(() => {
-    return records.filter((rec) => {
+    const rawFiltered = records.filter((rec) => {
       const q = searchQuery.toLowerCase().trim();
       const matchesQuery =
         !q ||
@@ -311,8 +317,7 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
       if (statusFilter === 'with_plates') {
         return Boolean(
           rec.plateNumber &&
-          rec.plateNumber !== 'UNREADABLE' &&
-          !rec.plateNumber.includes('UNREADABLE') &&
+          !isPlaceholderOrGarbledOcr(rec.plateNumber) &&
           rec.status !== 'Plate not legible at this distance' &&
           rec.formatType !== 'distance_gated'
         );
@@ -320,21 +325,20 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
       if (statusFilter === 'without_plates') {
         return Boolean(
           !rec.plateNumber ||
-          rec.plateNumber === 'UNREADABLE' ||
-          rec.plateNumber.includes('UNREADABLE') ||
+          isPlaceholderOrGarbledOcr(rec.plateNumber) ||
           rec.status === 'Plate not legible at this distance' ||
           rec.formatType === 'distance_gated' ||
           rec.status === 'Unreadable'
         );
       }
       if (statusFilter === 'valid') {
-        return rec.status === 'Valid format';
+        return (rec.isValidFormat || rec.status === 'Valid format') && !rec.isIncompleteCandidate && !isPlaceholderOrGarbledOcr(rec.plateNumber);
       }
       if (statusFilter === 'review') {
-        return rec.status === 'Low confidence - needs review';
+        return rec.status === 'Low confidence - needs review' || rec.recognitionState === 'NEEDS_REVIEW' || Boolean(rec.isIncompleteCandidate);
       }
       if (statusFilter === 'unreadable') {
-        return rec.status === 'Unreadable';
+        return rec.status === 'Unreadable' || rec.recognitionState === 'UNREADABLE' || isPlaceholderOrGarbledOcr(rec.plateNumber);
       }
       if (statusFilter === 'distant') {
         return rec.status === 'Plate not legible at this distance' || rec.formatType === 'distance_gated';
@@ -345,6 +349,19 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
 
       return true;
     });
+
+    // Deduplicate so each unique statutory plate number appears only once in the list
+    const seenPlates = new Set<string>();
+    const deduplicated: PlateRegistryRecord[] = [];
+    for (const rec of rawFiltered) {
+      const p = rec.plateNumber ? rec.plateNumber.toUpperCase().trim() : '';
+      if (p && p.length >= 6 && p !== 'UNREADABLE' && !p.includes('UNREADABLE')) {
+        if (seenPlates.has(p)) continue;
+        seenPlates.add(p);
+      }
+      deduplicated.push(rec);
+    }
+    return deduplicated;
   }, [records, searchQuery, statusFilter]);
 
   const activeRecord = useMemo(() => {
@@ -352,34 +369,58 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
     return records.find((r) => r.id === selectedRecordId) || filteredRecords[0] || records[0];
   }, [selectedRecordId, filteredRecords, records]);
 
-  // Summary Metrics computed strictly from real entries
+  const [entityStoreVersion, setEntityStoreVersion] = useState(0);
+  useEffect(() => entityStore.subscribe(() => setEntityStoreVersion((v) => v + 1)), []);
+
+  // Summary Metrics computed strictly from real entries + authoritative entityStore tracks
   const metrics = useMemo(() => {
+    const activeCamIds = new Set(cameras.map((c) => c.id));
+    const trackedVehiclesTotal = entityStore
+      .getAllStates()
+      .filter((s) => activeCamIds.size === 0 || activeCamIds.has(s.cameraId))
+      .reduce((sum, s) => sum + (s.cumulativeCounts?.totalVehicles || 0), 0);
     const total = records.length;
     const withPlates = records.filter(
       (r) =>
         r.plateNumber &&
-        r.plateNumber !== 'UNREADABLE' &&
-        !r.plateNumber.includes('UNREADABLE') &&
+        !isPlaceholderOrGarbledOcr(r.plateNumber) &&
         r.status !== 'Plate not legible at this distance' &&
         r.formatType !== 'distance_gated'
     ).length;
     const withoutPlates = records.filter(
       (r) =>
         !r.plateNumber ||
-        r.plateNumber === 'UNREADABLE' ||
-        r.plateNumber.includes('UNREADABLE') ||
+        isPlaceholderOrGarbledOcr(r.plateNumber) ||
         r.status === 'Plate not legible at this distance' ||
         r.formatType === 'distance_gated' ||
         r.status === 'Unreadable'
     ).length;
-    const formatValid = records.filter((r) => r.isValidFormat || r.status === 'Valid format').length;
-    const needsReview = records.filter((r) => r.status === 'Low confidence - needs review').length;
+    const sceneTotal = Math.max(total, trackedVehiclesTotal);
+    const sceneWithoutPlates = Math.max(withoutPlates, Math.max(0, sceneTotal - withPlates));
+    const formatValid = records.filter(
+      (r) => (r.isValidFormat || r.status === 'Valid format') && !r.isIncompleteCandidate && !isPlaceholderOrGarbledOcr(r.plateNumber)
+    ).length;
+    const needsReview = records.filter(
+      (r) => r.status === 'Low confidence - needs review' || r.recognitionState === 'NEEDS_REVIEW' || Boolean(r.isIncompleteCandidate)
+    ).length;
     const unreadable = records.filter((r) => r.status === 'Unreadable').length;
     const distant = records.filter((r) => r.status === 'Plate not legible at this distance' || r.formatType === 'distance_gated').length;
     const watchlist = records.filter((r) => r.dossier?.registrationStatus === 'Watchlist Flagged').length;
     const ev = records.filter((r) => Boolean(r.dossier?.fuelType?.toLowerCase().includes('electric'))).length;
-    return { total, withPlates, withoutPlates, formatValid, needsReview, unreadable, distant, watchlist, ev };
-  }, [records]);
+    return {
+      total,
+      sceneTotal,
+      withPlates,
+      withoutPlates,
+      sceneWithoutPlates,
+      formatValid,
+      needsReview,
+      unreadable,
+      distant,
+      watchlist,
+      ev,
+    };
+  }, [records, cameras, entityStoreVersion]);
 
   // High-Traffic Telemetry State (Phase 8 Audit & Observability)
   const [telemetry, setTelemetry] = useState<{
@@ -637,7 +678,7 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                 </span>
               </div>
               <p className="text-xs text-neutral-400 mt-0.5">
-                Automated Number Plate Recognition (ANPR) with position-aware format verification and simulated registry lookup.
+                Automated Number Plate Recognition (ANPR) with position-aware MoRTH format verification. External government VAHAN / Parivahan registry verification is not connected.
               </p>
             </div>
           </div>
@@ -690,10 +731,10 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                 id="clear-demo-anpr-btn"
                 onClick={onClearAllData}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-800 bg-neutral-900 px-3 py-1.5 text-xs font-medium text-neutral-400 hover:text-red-400 hover:border-red-900/60 transition-colors"
-                title="Clear all recorded plates from storage"
+                title="Clear displayed demo or session ANPR records (preserves persisted cameras and alerts)"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>Clear Records</span>
+                <span>{records.some((r) => r.isDemo) ? 'Clear Demo Data' : 'Clear Session Reads'}</span>
               </button>
             )}
 
@@ -727,9 +768,13 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
               </select>
             </div>
 
-            <div className="inline-flex items-center gap-2 rounded-lg bg-neutral-950/80 border border-neutral-800 px-3 py-1.5 text-xs text-neutral-400">
-              <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              <span>Simulated Registry Integration</span>
+            <div
+              id="vahan-connection-status-pill"
+              className="inline-flex items-center gap-2 rounded-lg bg-neutral-950/80 border border-neutral-800 px-3 py-1.5 text-xs text-neutral-300"
+              title="External government VAHAN / Parivahan verification is not connected; optical ANPR recognition operates independently."
+            >
+              <span className="h-2 w-2 rounded-full bg-amber-400" />
+              <span>External VAHAN Offline • Local ANPR</span>
             </div>
           </div>
         </div>
@@ -766,35 +811,35 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 mt-3 p-3 bg-neutral-950/60 rounded-lg border border-neutral-800/70 text-xs">
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Vehicles Seen</span>
-            <span id="telemetry-vehicles-seen" className="font-mono font-bold text-neutral-200">{metrics.total > 0 ? metrics.total : (telemetry.total_vehicles_detected || 0)}</span>
+            <span id="telemetry-vehicles-seen" className="font-mono font-bold text-neutral-200">{metrics.sceneTotal}</span>
           </div>
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Plates Localized</span>
-            <span id="telemetry-plates-localized" className="font-mono font-bold text-amber-300">{telemetry.total_plates_detected || (metrics.total - metrics.distant)}</span>
+            <span id="telemetry-plates-localized" className="font-mono font-bold text-amber-300">{metrics.withPlates}</span>
           </div>
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Recognized</span>
-            <span id="telemetry-recognized" className="font-mono font-bold text-emerald-400">{telemetry.ocr_recognized_count || metrics.formatValid}</span>
+            <span id="telemetry-recognized" className="font-mono font-bold text-emerald-400">{metrics.formatValid}</span>
           </div>
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Unreadable</span>
-            <span id="telemetry-unreadable" className="font-mono font-bold text-neutral-400">{telemetry.unreadable_plates_count || metrics.unreadable}</span>
+            <span id="telemetry-unreadable" className="font-mono font-bold text-neutral-400">{metrics.unreadable}</span>
           </div>
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Awaiting OCR</span>
-            <span id="telemetry-awaiting-ocr" className="font-mono font-bold text-blue-400">{telemetry.vehicles_awaiting_ocr || 0}</span>
+            <span id="telemetry-awaiting-ocr" className="font-mono font-bold text-blue-400">{telemetry.vehicles_awaiting_ocr ?? 0}</span>
           </div>
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Duplicates Prev.</span>
-            <span id="telemetry-duplicates-prev" className="font-mono font-bold text-purple-400">{telemetry.duplicate_records_prevented || 0}</span>
+            <span id="telemetry-duplicates-prev" className="font-mono font-bold text-purple-400">{telemetry.duplicate_records_prevented ?? 0}</span>
           </div>
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Frames Dropped</span>
-            <span id="telemetry-frames-dropped" className="font-mono font-bold text-red-400">{telemetry.frames_dropped || 0}</span>
+            <span id="telemetry-frames-dropped" className="font-mono font-bold text-red-400">{telemetry.frames_dropped ?? 0}</span>
           </div>
           <div>
             <span className="text-[10px] text-neutral-500 uppercase block font-medium">Avg Latency</span>
-            <span id="telemetry-avg-latency" className="font-mono font-bold text-cyan-400">{telemetry.avg_latency_ms || 28}ms</span>
+            <span id="telemetry-avg-latency" className="font-mono font-bold text-cyan-400">{typeof telemetry.avg_latency_ms === 'number' && telemetry.avg_latency_ms > 0 ? `${Math.round(telemetry.avg_latency_ms)}ms` : 'N/A'}</span>
           </div>
         </div>
 
@@ -908,22 +953,36 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                     <span className="font-bold text-amber-300 uppercase tracking-wider text-[11px]">
                       Registry Ground-Truth Transparency
                     </span>
-                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-mono text-amber-300">
-                      Why 9 Plates vs 25 Vehicles
+                    <span id="anpr-transparency-badge" className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-mono text-amber-300">
+                      {metrics.sceneTotal > 0
+                        ? `Live Registry: ${metrics.withPlates} Readable Plate${metrics.withPlates === 1 ? '' : 's'} / ${metrics.sceneTotal} Tracked Vehicle${metrics.sceneTotal === 1 ? '' : 's'}`
+                        : 'No Vehicles Tracked'}
                     </span>
                   </div>
-                  <p className="mt-1 text-neutral-300 text-[11px] leading-relaxed">
-                    The 17.8s street clip contains <strong>~25 physical vehicles</strong> (7 moving cars/SUVs, 8 parked cars, 6 moving 2-wheelers, 3 parked 2-wheelers, 1 auto-rickshaw). The Registry registers <strong>9 vehicles with readable plates</strong> (&ge;75% OCR confidence). The remaining <strong>16 vehicles</strong> were distance-gated (too distant for optical resolution), angled beyond readability, or two-wheelers without front plates.
+                  <p id="anpr-transparency-text" className="mt-1 text-neutral-300 text-[11px] leading-relaxed">
+                    {metrics.sceneTotal > 0 ? (
+                      <>
+                        The active footage has <strong>{metrics.sceneTotal} tracked vehicle{metrics.sceneTotal === 1 ? '' : 's'}</strong> ({metrics.total} logged in Registry).
+                        The Registry lists <strong>{metrics.withPlates} vehicle{metrics.withPlates === 1 ? '' : 's'} with readable license plate{metrics.withPlates === 1 ? '' : 's'}</strong>
+                        {metrics.formatValid > 0 ? ` (${metrics.formatValid} verified statutory format)` : ''}
+                        {metrics.needsReview > 0 ? ` and ${metrics.needsReview} candidate${metrics.needsReview === 1 ? '' : 's'} flagged for operator review` : ''}.
+                        {metrics.sceneWithoutPlates > 0
+                          ? ` The remaining ${metrics.sceneWithoutPlates} tracked vehicle${metrics.sceneWithoutPlates === 1 ? '' : 's'} were distance-gated, angled beyond optical readability, or two-wheelers without visible front plates.`
+                          : ''}
+                      </>
+                    ) : (
+                      'No vehicles have been registered yet. Upload footage or play surveillance video to extract vehicle plates.'
+                    )}
                   </p>
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-mono">
-                    <span className="text-emerald-300 bg-emerald-950/70 border border-emerald-800/60 px-2 py-0.5 rounded">
+                    <span id="transparency-readable-plates" className="text-emerald-300 bg-emerald-950/70 border border-emerald-800/60 px-2 py-0.5 rounded">
                       Readable Plates: {metrics.withPlates}
                     </span>
-                    <span className="text-neutral-400 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded">
-                      Unreadable / Distant: {metrics.withoutPlates}
+                    <span id="transparency-unreadable" className="text-neutral-400 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded">
+                      Unreadable / Distant: {metrics.sceneWithoutPlates}
                     </span>
-                    <span className="text-amber-300 bg-amber-950/70 border border-amber-800/60 px-2 py-0.5 rounded">
-                      Scene Total: ~25 Vehicles
+                    <span id="transparency-scene-total" className="text-amber-300 bg-amber-950/70 border border-amber-800/60 px-2 py-0.5 rounded">
+                      Scene Total: {metrics.sceneTotal} Vehicles
                     </span>
                   </div>
                 </div>
@@ -993,6 +1052,7 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  id="anpr-filter-valid"
                   onClick={() => setStatusFilter('valid')}
                   className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     statusFilter === 'valid'
@@ -1004,6 +1064,7 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  id="anpr-filter-review"
                   onClick={() => setStatusFilter('review')}
                   className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     statusFilter === 'review'
@@ -1067,6 +1128,21 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                   const isWatchlist = record.dossier?.registrationStatus === 'Watchlist Flagged';
                   const isEV = record.dossier?.fuelType?.includes('Electric');
                   const cameraExists = cameras.some((c) => c.id === record.cameraId);
+                  const cardDecision = evaluateAnprDisplayDecision({
+                    plateText: record.plateNumber,
+                    rawOcrText: record.rawOcrText,
+                    confidence: record.confidence,
+                    isReadable: record.status !== 'Unreadable' && !isPlaceholderOrGarbledOcr(record.plateNumber),
+                    isValidFormat: record.isValidFormat && !record.isIncompleteCandidate,
+                    isIncompleteCandidate: record.isIncompleteCandidate || isIncompletePlateCandidate(record.plateNumber),
+                    recognitionState: record.recognitionState,
+                    charConfidences: record.charConfidences,
+                  });
+                  const displayTitle = cardDecision.showCandidateStringAsPlate
+                    ? cardDecision.displayText
+                    : cardDecision.displayMode === 'CANDIDATE_REVIEW'
+                    ? `Candidate: ${cardDecision.rawOcrText || record.plateNumber}`
+                    : 'Plate unreadable';
 
                   return (
                     <div
@@ -1100,14 +1176,14 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                               <div className="h-10 w-24 rounded border border-neutral-750 bg-black overflow-hidden flex items-center justify-center shrink-0" title="Plate Crop">
                                 <img
                                   src={record.cropUrl}
-                                  alt={`Crop of ${record.plateNumber}`}
+                                  alt={`Crop of ${displayTitle}`}
                                   className="max-h-full max-w-full object-contain"
                                 />
                               </div>
                             ) : (
                               <div className="flex items-center rounded-md border border-neutral-700 bg-white px-2 py-1 font-mono font-bold tracking-wider text-xs text-neutral-950 shrink-0">
                                 <span className="text-[8px] text-blue-800 font-extrabold mr-1 border-r border-neutral-300 pr-1">IND</span>
-                                <span>{record.bestGuessPlate || record.plateNumber}</span>
+                                <span>{cardDecision.showCandidateStringAsPlate ? cardDecision.displayText : cardDecision.badgeLabel}</span>
                               </div>
                             )}
                           </div>
@@ -1115,7 +1191,7 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                           <div>
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className="text-sm font-semibold text-neutral-200">
-                                {record.bestGuessPlate || record.plateNumber}
+                                {displayTitle}
                               </span>
                               {record.isAiAssisted && (
                                 <span className="inline-flex items-center gap-1 rounded bg-cyan-950/90 border border-cyan-700/70 px-1.5 py-0.2 text-[10px] font-semibold text-cyan-300">
@@ -1178,6 +1254,18 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                                 : 'No registry record attached'}
                             </span>
 
+                            {/* Alternative OCR Candidate Reads for this Vehicle */}
+                            {record.alternativeReads && record.alternativeReads.length > 0 && (
+                              <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                                <span className="text-[10px] text-neutral-400">Alternative reads:</span>
+                                {record.alternativeReads.map((alt, aIdx) => (
+                                  <span key={aIdx} className="rounded bg-neutral-800 border border-neutral-700 px-1.5 py-0.2 text-[9px] font-mono text-neutral-300">
+                                    {alt}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
                             {/* Per-character confidence breakdown if available */}
                             {record.charConfidences && record.charConfidences.length > 0 && (
                               <div className="mt-1 flex items-center gap-0.5 overflow-x-auto py-0.5">
@@ -1234,13 +1322,12 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                           Seen at {formatVideoTimestamp(record.videoTime)}
                         </span>
 
-                        {(cameraExists || cameras.length > 0) && record.videoTime !== undefined ? (
+                        {cameraExists && record.videoTime !== undefined ? (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              const targetCamId = cameraExists ? record.cameraId : cameras[0]?.id;
-                              onJumpToFootage(targetCamId, record.videoTime || 0, record.plateNumber);
+                              onJumpToFootage(record.cameraId, record.videoTime || 0, record.plateNumber);
                             }}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 px-2.5 py-1 text-xs font-medium text-amber-400 transition-colors"
                           >
@@ -1248,8 +1335,8 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                             Jump to Moment
                           </button>
                         ) : (
-                          <span className="text-[11px] text-neutral-600 italic">
-                            Source unavailable
+                          <span className="text-[11px] text-neutral-500 italic" title="Original camera feed is no longer loaded">
+                            {record.cameraId === 'cam-image-upload' ? 'Static Image Capture' : 'Source feed not loaded'}
                           </span>
                         )}
                       </div>
@@ -1391,24 +1478,24 @@ export const ANPRRegistryView: React.FC<ANPRRegistryViewProps> = ({
                   <div className="rounded-xl border border-neutral-800 bg-neutral-950/60 p-5 text-center">
                     <Car className="mx-auto h-8 w-8 text-neutral-600 mb-2" />
                     <h3 className="text-sm font-semibold text-neutral-200">
-                      {activeRecord.isValidFormat ? 'Plate read - no registry record' : 'No Registry Record Attached'}
+                      {activeRecord.isValidFormat ? 'OCR Verified — External VAHAN Not Connected' : 'Candidate Needs Review — No Registry Record'}
                     </h3>
                     <p className="mt-1 text-xs text-neutral-400">
                       {activeRecord.isValidFormat
-                        ? 'Plate was read and validated, but no matching record exists in the demo registry. No synthetic record is invented.'
-                        : 'Registry data is never attached to unreadable or low-confidence reads. Simulated records are only returned for validated exact matches.'}
+                        ? 'Plate format and OCR recognition succeeded locally, but external government VAHAN / Parivahan registry verification is not connected.'
+                        : 'Registry details are never synthesized or attached to partial/uncertain OCR candidates. OCR recognition operates independently.'}
                     </p>
 
                     {/* Statutory Parivahan / VAHAN Gateway Status Notice */}
                     <div className="mt-3 p-3 rounded-lg bg-neutral-900 border border-neutral-800 text-left">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-300 mb-1">
                         <ShieldAlert className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                        <span>Official Parivahan / VAHAN Gateway Status</span>
+                        <span>External VAHAN / Parivahan Verification Offline</span>
                       </div>
                       <p className="text-[11px] text-neutral-400 leading-relaxed">
-                        Official VAHAN owner dossier requires configured <code className="text-amber-400">PARIVAHAN_API_KEY</code>.
-                        Under India's DPDP Act 2023, automated scraping of parivahan.gov.in is strictly prohibited.
-                        Optical camera recognition is independently verified above.
+                        External government VAHAN / Parivahan API verification is not connected (<code className="text-amber-400">PARIVAHAN_API_KEY</code> unconfigured).
+                        Under India's DPDP Act 2023, automated scraping of parivahan.gov.in is prohibited.
+                        Optical camera recognition is independent of external registry lookups.
                       </p>
                     </div>
 

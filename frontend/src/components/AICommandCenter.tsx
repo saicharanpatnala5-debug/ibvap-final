@@ -53,13 +53,27 @@ import {
 } from '../services/aiCommandCenter';
 import { getActiveCameraFrameSnapshot } from '../services/cameraFrameRegistry';
 import { entityStore } from '../services/entityStore';
-import { loadStoredChatHistory, saveStoredChatHistory, loadStoredPlateRecords } from '../services/storageService';
+import { videoAnalysisService } from '../services/videoAnalysisService';
+import {
+  classifyCopilotQuery,
+  isWelcomeChatMessage,
+  buildClipChatScopeKey,
+  extractFrameForTimestampNonDisruptive,
+  sampleWholeClipFramesNonDisruptive,
+} from '../services/copilotGrounding';
+import {
+  loadStoredChatHistory,
+  saveStoredChatHistory,
+  clearStoredChatHistory,
+  loadStoredPlateRecords,
+} from '../services/storageService';
 import { ExplainableRecommendationCard } from './ExplainableRecommendationCard';
 import { InvestigationReportCard } from './InvestigationReportCard';
 import { AIPredictiveCard, AnomalyCard } from './AIPredictiveCard';
 
 interface AICommandCenterProps {
   cameras: CameraFeedItem[];
+  readyCameraCount?: number;
   alerts: AlertIncident[];
   plateRecords?: PlateRegistryRecord[];
   onAcknowledgeAlert: (alertId: string) => void;
@@ -77,6 +91,7 @@ interface AICommandCenterProps {
 
 export const AICommandCenter: React.FC<AICommandCenterProps> = ({
   cameras,
+  readyCameraCount,
   alerts,
   plateRecords,
   onAcknowledgeAlert,
@@ -95,88 +110,160 @@ export const AICommandCenter: React.FC<AICommandCenterProps> = ({
   const [activeSubTab, setActiveSubTab] = useState<'chat' | 'anomalies_predictions' | 'audit_log'>('chat');
 
   // Copilot connection / model status state
-  type CopilotState = 'online' | 'gateway_down' | 'starting_up' | 'no_api_key' | 'invalid_key' | 'gemini_error';
+  type CopilotState =
+    | 'online'
+    | 'configuring'
+    | 'gateway_down'
+    | 'starting_up'
+    | 'no_api_key'
+    | 'invalid_key'
+    | 'quota_exceeded'
+    | 'network_error'
+    | 'model_unavailable'
+    | 'inference_failed'
+    | 'timeout';
 
   const [copilotStatus, setCopilotStatus] = useState<{
     online: boolean;
     state: CopilotState;
+    providerStatus?: string;
     provider?: string;
     model?: string;
+    hasKey?: boolean;
+    hasGeminiKey?: boolean;
+    lastInferenceLatencyMs?: number | null;
     reason: string;
     services?: Record<string, any>;
   }>({
     online: false,
     state: 'starting_up',
+    providerStatus: 'NOT_CONFIGURED',
     reason: 'Checking copilot connection...',
   });
 
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+  const consecutiveFailuresRef = useRef(0);
+  const keyModalLoadingRef = useRef(false);
+
+  const mapServerProviderState = (data: any): CopilotState => {
+    const ps = String(data?.providerStatus || '').toUpperCase();
+    if (data?.verified || data?.reachable || data?.geminiReachable || ps === 'CONNECTED') return 'online';
+    if (ps === 'CONFIGURING') return 'configuring';
+    if (ps === 'TIMEOUT') return 'timeout';
+    if (ps === 'INVALID_KEY') return 'invalid_key';
+    if (ps === 'QUOTA_EXCEEDED') return 'quota_exceeded';
+    if (ps === 'NETWORK_ERROR') return 'network_error';
+    if (ps === 'MODEL_UNAVAILABLE') return 'model_unavailable';
+    if (ps === 'INFERENCE_FAILED') return 'inference_failed';
+    if (data?.status === 'starting' || data?.services?.gateway?.status === 'starting') return 'starting_up';
+    if (!data?.hasKey && !data?.hasGeminiKey) return 'no_api_key';
+    const err = String(data?.lastErrorCode || '').toUpperCase();
+    if (err.includes('TIMEOUT') || err.includes('ETIMEDOUT')) {
+      return 'timeout';
+    }
+    if (err.includes('INVALID_KEY') || err.includes('401') || err.includes('403') || err.includes('INVALID_ARGUMENT')) {
+      return 'invalid_key';
+    }
+    if (err.includes('QUOTA') || err.includes('429') || err.includes('RESOURCE_EXHAUSTED')) {
+      return 'quota_exceeded';
+    }
+    if (err.includes('NETWORK') || err.includes('ENOTFOUND') || err.includes('ECONN')) {
+      return 'network_error';
+    }
+    if (err.includes('MODEL') || err.includes('404') || err.includes('NOT_FOUND')) {
+      return 'model_unavailable';
+    }
+    return 'inference_failed';
+  };
 
   const fetchCopilotStatus = useCallback(async () => {
     setIsCheckingHealth(true);
     try {
-      const res = await fetch('/api/health', { signal: AbortSignal.timeout(2500) });
+      const res = await fetch('/api/health', { signal: AbortSignal.timeout(6000) });
       if (res.ok) {
+        consecutiveFailuresRef.current = 0;
         const data = await res.json();
-        if (data.reachable || data.geminiReachable) {
+        if (keyModalLoadingRef.current) {
+          return;
+        }
+        const mapped = mapServerProviderState(data);
+        if (mapped === 'online') {
           setCopilotStatus({
             online: true,
             state: 'online',
+            providerStatus: data.providerStatus || 'CONNECTED',
             provider: data.provider || 'gemini',
             model: data.model,
-            reason: `Connected to ${data.provider || 'AI'} (${data.model || 'model'})`,
+            hasKey: Boolean(data.hasKey),
+            hasGeminiKey: Boolean(data.hasGeminiKey),
+            lastInferenceLatencyMs: data.lastInferenceLatencyMs ?? null,
+            reason: `Connected to ${data.provider || 'Gemini'} (${data.model || 'model'})`,
             services: data.services,
           });
-        } else if (data.status === 'starting' || data.services?.gateway?.status === 'starting') {
+        } else if (mapped === 'starting_up') {
           setCopilotStatus({
             online: false,
             state: 'starting_up',
+            providerStatus: data.providerStatus || 'CONFIGURING',
+            hasKey: Boolean(data.hasKey),
+            hasGeminiKey: Boolean(data.hasGeminiKey),
             reason: 'Services are starting up. Please wait...',
             services: data.services,
           });
-        } else if (!data.hasKey && !data.hasGeminiKey) {
+        } else if (mapped === 'no_api_key') {
           setCopilotStatus({
             online: false,
             state: 'no_api_key',
+            providerStatus: 'NOT_CONFIGURED',
+            hasKey: false,
+            hasGeminiKey: false,
             reason: 'No API key configured. Click to set your Gemini API key.',
             provider: data.provider,
             services: data.services,
           });
-        } else if (
-          data.lastErrorCode === 'AUTH_INVALID_KEY' ||
-          data.lastErrorCode === '401' ||
-          data.lastErrorCode?.includes('INVALID_ARGUMENT') ||
-          data.lastErrorCode?.includes('403')
-        ) {
-          setCopilotStatus({
-            online: false,
-            state: 'invalid_key',
-            reason: 'Invalid API key. The configured key was rejected by the provider.',
-            provider: data.provider,
-            services: data.services,
-          });
         } else {
+          const fallbackReasons: Record<string, string> = {
+            configuring: 'Verifying Gemini API credentials and available models...',
+            timeout: 'Gemini verification timed out. Please check network access or retry.',
+            invalid_key: 'Invalid API key. The configured key was rejected by Gemini.',
+            quota_exceeded: 'Gemini quota or rate limit exceeded.',
+            network_error: 'Network error reaching Gemini API.',
+            model_unavailable: 'No compatible Gemini generateContent model available for this key.',
+            inference_failed: 'Gemini inference check failed.',
+          };
           setCopilotStatus({
             online: false,
-            state: 'gemini_error',
-            reason: data.lastErrorCode || `${data.provider || 'AI'} provider error. Check quota or network.`,
+            state: mapped,
+            providerStatus: data.providerStatus || mapped.toUpperCase(),
+            hasKey: Boolean(data.hasKey),
+            hasGeminiKey: Boolean(data.hasGeminiKey),
+            model: data.model,
+            reason: data.lastErrorMessage || data.lastErrorCode || fallbackReasons[mapped] || 'Gemini provider error.',
             provider: data.provider,
             services: data.services,
           });
         }
       } else {
+        consecutiveFailuresRef.current += 1;
+        if (consecutiveFailuresRef.current >= 2) {
+          setCopilotStatus({
+            online: false,
+            state: 'gateway_down',
+            providerStatus: 'NETWORK_ERROR',
+            reason: `Gateway returned HTTP ${res.status}.`,
+          });
+        }
+      }
+    } catch {
+      consecutiveFailuresRef.current += 1;
+      if (consecutiveFailuresRef.current >= 2) {
         setCopilotStatus({
           online: false,
           state: 'gateway_down',
-          reason: `Gateway returned HTTP ${res.status}.`,
+          providerStatus: 'NETWORK_ERROR',
+          reason: 'Gateway unreachable (port 3000 offline). Run npm run dev:all.',
         });
       }
-    } catch {
-      setCopilotStatus({
-        online: false,
-        state: 'gateway_down',
-        reason: 'Gateway unreachable (port 3000 offline). Run npm run dev:all.',
-      });
     } finally {
       setIsCheckingHealth(false);
     }
@@ -195,14 +282,124 @@ export const AICommandCenter: React.FC<AICommandCenterProps> = ({
   const [providerModel, setProviderModel] = useState('');
   const [keyInputValue, setKeyInputValue] = useState('');
   const [showKeySecret, setShowKeySecret] = useState(false);
-  const [rememberKey, setRememberKey] = useState(true);
   const [keyModalLoading, setKeyModalLoading] = useState(false);
   const [keyModalError, setKeyModalError] = useState<string | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<
+    Array<{ id: string; name: string; displayName?: string; vision?: boolean; recommended?: boolean }>
+  >([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const verifyAbortControllerRef = useRef<AbortController | null>(null);
+  const verifyTimedOutRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      verifyAbortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const fetchAvailableModels = async (refresh = false, providerOverride?: 'gemini' | 'openai_compatible' | 'anthropic') => {
+    const prov = providerOverride || selectedProvider;
+    setModelsLoading(true);
+    setModelsError(null);
+    try {
+      const res = await fetch(`/api/ai/models?provider=${encodeURIComponent(prov)}${refresh ? '&refresh=1' : ''}`, {
+        signal: AbortSignal.timeout(12000),
+      });
+      const data = await res.json();
+      const models = Array.isArray(data?.availableModels) ? data.availableModels : [];
+      setDiscoveredModels(models);
+      if (data?.activeModel) {
+        setProviderModel(data.activeModel);
+      } else if (models.length > 0) {
+        setProviderModel(models[0].id);
+      }
+      if (data?.error) {
+        setModelsError(data.error);
+      }
+    } catch (err: any) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        setModelsError('Model list request timed out after 12s.');
+      } else {
+        setModelsError('Unable to query Gateway model catalog.');
+      }
+    } finally {
+      setModelsLoading(false);
+    }
+  };
 
   const handleOpenKeyModal = () => {
     setKeyModalError(null);
     setKeyInputValue('');
+    setShowKeySecret(false);
     setIsKeyModalOpen(true);
+    void fetchAvailableModels(false, selectedProvider);
+  };
+
+  const handleCancelKeyModal = () => {
+    if (verifyAbortControllerRef.current) {
+      verifyTimedOutRef.current = false;
+      verifyAbortControllerRef.current.abort();
+      verifyAbortControllerRef.current = null;
+    }
+    keyModalLoadingRef.current = false;
+    setKeyModalLoading(false);
+    setIsKeyModalOpen(false);
+    void fetchCopilotStatus();
+  };
+
+  const handleSelectModel = async (newModelId: string) => {
+    setProviderModel(newModelId);
+    if (!copilotStatus.hasKey && !copilotStatus.hasGeminiKey && !copilotStatus.online) {
+      return;
+    }
+    verifyAbortControllerRef.current?.abort();
+    const ac = new AbortController();
+    verifyAbortControllerRef.current = ac;
+    verifyTimedOutRef.current = false;
+    const timeoutId = window.setTimeout(() => {
+      verifyTimedOutRef.current = true;
+      ac.abort();
+    }, 26000);
+
+    keyModalLoadingRef.current = true;
+    setKeyModalLoading(true);
+    setKeyModalError(null);
+    try {
+      const res = await fetch('/api/ai/select-model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: newModelId }),
+        signal: ac.signal,
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setCopilotStatus((prev) => ({
+          ...prev,
+          online: true,
+          state: 'online',
+          providerStatus: 'CONNECTED',
+          model: data.model || newModelId,
+          lastInferenceLatencyMs: data.latencyMs ?? prev.lastInferenceLatencyMs,
+          reason: `Connected to ${data.provider || selectedProvider} (${data.model || newModelId})`,
+        }));
+      } else {
+        setKeyModalError(data.message || 'Selected model could not be verified.');
+      }
+    } catch (err: any) {
+      if (verifyTimedOutRef.current) {
+        setKeyModalError('Model verification timed out after 25s. Click Retry or choose another model.');
+      } else if (err?.name !== 'AbortError') {
+        setKeyModalError('Network error verifying selected model.');
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (verifyAbortControllerRef.current === ac) {
+        verifyAbortControllerRef.current = null;
+      }
+      keyModalLoadingRef.current = false;
+      setKeyModalLoading(false);
+    }
   };
 
   const handleSaveKey = async (e?: React.FormEvent) => {
@@ -212,8 +409,29 @@ export const AICommandCenter: React.FC<AICommandCenterProps> = ({
       setKeyModalError(`Please enter a valid ${selectedProvider === 'gemini' ? 'Gemini' : selectedProvider} API key.`);
       return;
     }
+
+    verifyAbortControllerRef.current?.abort();
+    const ac = new AbortController();
+    verifyAbortControllerRef.current = ac;
+    verifyTimedOutRef.current = false;
+    const prevStatusSnapshot = copilotStatus;
+
+    const clientTimeoutId = window.setTimeout(() => {
+      verifyTimedOutRef.current = true;
+      ac.abort();
+    }, 26000);
+
+    keyModalLoadingRef.current = true;
     setKeyModalLoading(true);
     setKeyModalError(null);
+    setCopilotStatus((prev) => ({
+      ...prev,
+      online: prev.online,
+      state: 'configuring',
+      providerStatus: 'CONFIGURING',
+      reason: 'Verifying credentials and available models (up to 25s)...',
+    }));
+
     try {
       const res = await fetch('/api/ai/set-key', {
         method: 'POST',
@@ -223,26 +441,92 @@ export const AICommandCenter: React.FC<AICommandCenterProps> = ({
           provider: selectedProvider,
           baseUrl: providerBaseUrl.trim() || undefined,
           model: providerModel.trim() || undefined,
-          remember: rememberKey,
         }),
+        signal: ac.signal,
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
+        if (Array.isArray(data.availableModels)) {
+          setDiscoveredModels(
+            data.availableModels.map((m: any) => ({
+              id: m.id,
+              name: m.recommended ? `${m.displayName || m.id} (Recommended)` : m.displayName || m.id,
+              displayName: m.displayName,
+              vision: m.supportsImageInput,
+              recommended: m.recommended,
+            }))
+          );
+        }
+        setProviderModel(data.model || '');
         setCopilotStatus({
           online: true,
           state: 'online',
+          providerStatus: data.providerStatus || 'CONNECTED',
           provider: data.provider || selectedProvider,
           model: data.model,
-          reason: `Connected to ${data.provider || selectedProvider}`,
+          hasKey: true,
+          hasGeminiKey: (data.provider || selectedProvider) === 'gemini',
+          lastInferenceLatencyMs: data.latencyMs ?? null,
+          reason: `Connected to ${data.provider || selectedProvider} (${data.model || 'verified'})`,
         });
         setIsKeyModalOpen(false);
         setKeyInputValue('');
       } else {
-        setKeyModalError(data.message || 'Key verification failed. Please check the key.');
+        if (prevStatusSnapshot.online) {
+          setCopilotStatus(prevStatusSnapshot);
+        } else {
+          const failedState = mapServerProviderState(data);
+          setCopilotStatus((prev) => ({
+            ...prev,
+            online: false,
+            state: failedState === 'online' ? 'inference_failed' : failedState,
+            providerStatus: data.providerStatus || data.error || 'INVALID_KEY',
+            hasKey: Boolean(data.providerStatus && data.providerStatus !== 'NOT_CONFIGURED'),
+            hasGeminiKey: Boolean(data.providerStatus && data.providerStatus !== 'NOT_CONFIGURED' && selectedProvider === 'gemini'),
+            reason: data.message || 'Key verification failed.',
+          }));
+        }
+        setKeyModalError(data.message || `Key verification failed (HTTP ${res.status}). Check your key and click Retry.`);
       }
-    } catch {
-      setKeyModalError('Network error connecting to gateway.');
+    } catch (err: any) {
+      if (err?.name === 'AbortError' && !verifyTimedOutRef.current) {
+        setCopilotStatus(prevStatusSnapshot);
+        setKeyModalError('Verification cancelled. You can edit the key and click Save & Connect to retry.');
+      } else if (verifyTimedOutRef.current || err?.name === 'TimeoutError') {
+        if (prevStatusSnapshot.online) {
+          setCopilotStatus(prevStatusSnapshot);
+        } else {
+          setCopilotStatus((prev) => ({
+            ...prev,
+            online: false,
+            state: 'timeout',
+            providerStatus: 'TIMEOUT',
+            reason: 'Verification timed out after 25s.',
+          }));
+        }
+        setKeyModalError(
+          'Gemini key verification timed out after 25 seconds. Check your internet access to Google AI Studio and click Retry.'
+        );
+      } else {
+        if (prevStatusSnapshot.online) {
+          setCopilotStatus(prevStatusSnapshot);
+        } else {
+          setCopilotStatus((prev) => ({
+            ...prev,
+            online: false,
+            state: 'network_error',
+            providerStatus: 'NETWORK_ERROR',
+            reason: 'Network error connecting to gateway.',
+          }));
+        }
+        setKeyModalError('Network error connecting to Gateway. Ensure Gateway is running and click Retry.');
+      }
     } finally {
+      window.clearTimeout(clientTimeoutId);
+      if (verifyAbortControllerRef.current === ac) {
+        verifyAbortControllerRef.current = null;
+      }
+      keyModalLoadingRef.current = false;
       setKeyModalLoading(false);
     }
   };
@@ -253,9 +537,14 @@ export const AICommandCenter: React.FC<AICommandCenterProps> = ({
     try {
       const res = await fetch('/api/ai/remove-key', { method: 'POST' });
       if (res.ok) {
+        setDiscoveredModels([]);
+        setProviderModel('');
         setCopilotStatus({
           online: false,
           state: 'no_api_key',
+          providerStatus: 'NOT_CONFIGURED',
+          hasKey: false,
+          hasGeminiKey: false,
           reason: 'NO_API_KEY',
         });
         setIsKeyModalOpen(false);
@@ -268,30 +557,99 @@ export const AICommandCenter: React.FC<AICommandCenterProps> = ({
     }
   };
 
-  // Chat message state initialized from persistent storage
-  const [messages, setMessages] = useState<AIChatMessage[]>(() => {
-    const stored = loadStoredChatHistory();
-    if (stored && stored.length > 0) return stored;
-    return [
+  const pickDefaultCamera = useCallback((cams: CameraFeedItem[]) => {
+    if (!cams || cams.length === 0) return undefined;
+    const completedState = entityStore
+      .getAllStates()
+      .find((s) => s.analysisStatus === 'COMPLETED' && cams.some((c) => c.id === s.cameraId));
+    if (completedState) {
+      const matched = cams.find((c) => c.id === completedState.cameraId);
+      if (matched) return matched;
+    }
+    return (
+      cams.find((c) => !c.archived && !c.isTestFixture && c.sourceUrl && !c.sourceUrl.startsWith('blob:')) ||
+      cams[cams.length - 1] ||
+      cams[0]
+    );
+  }, []);
+
+  const [selectedCameraId, setSelectedCameraId] = useState<string | undefined>(() => pickDefaultCamera(cameras)?.id);
+
+  useEffect(() => {
+    if (!cameras || cameras.length === 0) {
+      if (selectedCameraId !== undefined) setSelectedCameraId(undefined);
+      return;
+    }
+    if (!selectedCameraId || !cameras.some((c) => c.id === selectedCameraId)) {
+      setSelectedCameraId(pickDefaultCamera(cameras)?.id);
+    }
+  }, [cameras, selectedCameraId, pickDefaultCamera]);
+
+  const activeCamera = cameras.find((c) => c.id === selectedCameraId) || pickDefaultCamera(cameras);
+  const activeCamAnalysisMeta = activeCamera ? videoAnalysisService.getAnalysisMeta(activeCamera.id) : undefined;
+  const activeCamSharedState = activeCamera ? entityStore.getCameraState(activeCamera.id) : undefined;
+  const activeChatScope = buildClipChatScopeKey(
+    activeCamera,
+    activeCamAnalysisMeta?.analysisId || activeCamSharedState?.analysisId
+  );
+
+  const readyCount = readyCameraCount ?? cameras.length;
+  const buildFreshWelcome = useCallback(
+    (): AIChatMessage[] => [
       {
-        id: 'welcome-msg',
+        id: `welcome-${Date.now()}`,
         sender: 'ai',
-        source: 'fallback',
-        reason: 'platform initialized',
+        isWelcome: true,
         text: `**IBVAP AI Command Center is active & grounded in live surveillance state.**
 
-I continuously analyze your registered cameras (${cameras.length} active), real-time alerts (${alerts.length} logged), virtual perimeter breaches, and ANPR license plate scans.
+I continuously analyze your workspace feeds (${readyCount} ready${cameras.length !== readyCount ? ` / ${cameras.length} registered` : ''}), real-time alerts (${alerts.length} logged), virtual perimeter breaches, and ANPR license plate scans.
 
 Ask me anything or pick a quick command to begin:`,
-        timestamp: Date.now() - 10000,
+        timestamp: Date.now(),
       },
-    ];
+    ],
+    [readyCount, cameras.length, alerts.length]
+  );
+
+  // Chat message state initialized from persistent storage scoped to current footage
+  const [messages, setMessages] = useState<AIChatMessage[]>(() => {
+    const stored = loadStoredChatHistory(activeChatScope);
+    if (stored && stored.length > 0) return stored;
+    return buildFreshWelcome();
   });
 
-  // Persist chat messages on update
+  // Track active scope changes: switch conversation and reset session memory when clip changes
+  const prevChatScopeRef = useRef(activeChatScope);
   useEffect(() => {
-    saveStoredChatHistory(messages);
-  }, [messages]);
+    if (prevChatScopeRef.current !== activeChatScope) {
+      prevChatScopeRef.current = activeChatScope;
+      const stored = loadStoredChatHistory(activeChatScope);
+      setMessages(stored && stored.length > 0 ? stored : buildFreshWelcome());
+      setAttachedFile(null);
+      setSessionMemory({
+        investigationCount: 0,
+        focusedCameraId: activeCamera?.id,
+      });
+    }
+  }, [activeChatScope, buildFreshWelcome, activeCamera?.id]);
+
+  // When all cameras are cleared (platform reset), reset chat immediately
+  useEffect(() => {
+    if (cameras.length === 0) {
+      clearStoredChatHistory();
+      setMessages(buildFreshWelcome());
+    }
+  }, [cameras.length, buildFreshWelcome]);
+
+  // Persist chat messages on update scoped to active footage
+  useEffect(() => {
+    saveStoredChatHistory(messages, activeChatScope);
+  }, [messages, activeChatScope]);
+
+  const handleClearChat = useCallback(() => {
+    clearStoredChatHistory(activeChatScope);
+    setMessages(buildFreshWelcome());
+  }, [activeChatScope, buildFreshWelcome]);
 
   const [inputQuery, setInputQuery] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
@@ -443,22 +801,33 @@ Ask me anything or pick a quick command to begin:`,
       text: '',
       timestamp: Date.now(),
       source: 'gemini',
+      retryQuery: text,
       isStreaming: true,
     };
     setMessages((prev) => [...prev, placeholderAiMessage]);
 
     try {
-      // 1. Capture live camera frame snapshot (optical ground truth at native resolution)
-      const frameSnapshot = getActiveCameraFrameSnapshot(sessionMemory.focusedCameraId);
-      const targetCamName = frameSnapshot?.cameraName || cameras[0]?.name || 'Primary Surveillance Feed';
-      const targetCamId = frameSnapshot?.cameraId || sessionMemory.focusedCameraId || cameras[0]?.id;
+      // 1. Capture & freeze active camera/clip/playback state synchronously at submission time
+      const fallbackCam = activeCamera || pickDefaultCamera(cameras) || cameras[0];
+      const targetCamId = fallbackCam?.id;
+      const targetCamObj = cameras.find((c) => c.id === targetCamId) || fallbackCam;
+      const targetCamName = targetCamObj?.name || 'Primary Surveillance Feed';
 
-      // Motion query detection: send 2 frames (current + ~1.0s earlier) for speed/movement analysis
+      const frameSnapshot = getActiveCameraFrameSnapshot(targetCamId);
+      const sharedState = targetCamId ? entityStore.getCameraState(targetCamId) : null;
+      const cachedAnalysis = targetCamId ? videoAnalysisService.getCachedAnalysis(targetCamId) : undefined;
+      const analysisMeta = targetCamId ? videoAnalysisService.getAnalysisMeta(targetCamId) : undefined;
+      const activeAnalysisId =
+        analysisMeta?.analysisId || cachedAnalysis?.analysisId || sharedState?.analysisId;
+      const activeClipHash =
+        targetCamObj?.clipHash || analysisMeta?.clipHash || cachedAnalysis?.clipHash || sharedState?.clipHash;
+      const knownDurationSec = cachedAnalysis?.duration || 0;
+
+      const frozenCurrentTime = frameSnapshot?.currentTime ?? sharedState?.videoTime ?? 0;
+      const frozenVisibleNow = [...(frameSnapshot?.trackedObjects || sharedState?.visibleEntitiesNow || [])];
+      const frozenFrameBase64 = frameSnapshot?.dataUrl;
       const isMovementQuery = /\b(move|moving|motion|speed|fast|slow|direction|velocity|towards|where did)\b/i.test(text);
-      const motionFrameBase64 = isMovementQuery ? frameSnapshot?.motionDataUrl : undefined;
-
-      // Always send the active decoded video frame if available
-      const frameBase64 = frameSnapshot?.dataUrl;
+      const frozenMotionBase64 = isMovementQuery ? frameSnapshot?.motionDataUrl : undefined;
 
       // Target crop if operator asked about a specific vehicle/person
       let attachedCrop: string | undefined = undefined;
@@ -468,30 +837,97 @@ Ask me anything or pick a quick command to begin:`,
         if (currentAttachment.trackId !== undefined) attachedTrackId = currentAttachment.trackId;
       }
 
-      // 2. Prepare conversation history for natural multi-turn context (last 10 turns)
+      // 2. Classify query intent & resolve exact frame without disrupting live video playback
+      const queryClass = classifyCopilotQuery(text);
+      let frameBase64: string | undefined = undefined;
+      let motionFrameBase64: string | undefined = undefined;
+      let currentTime: number | undefined = frozenCurrentTime;
+      let visibleNow = frozenVisibleNow;
+      let sampledFrames: Array<{ timestampSec: number; frameBase64: string }> | undefined = undefined;
+
+      if (queryClass.intent === 'timestamp' && queryClass.requestedTimestampSec !== null) {
+        const reqTs = queryClass.requestedTimestampSec;
+        if (frozenFrameBase64 && Math.abs(frozenCurrentTime - reqTs) <= 0.35) {
+          frameBase64 = frozenFrameBase64;
+          currentTime = Number(frozenCurrentTime.toFixed(2));
+          visibleNow = targetCamId ? videoAnalysisService.getDetectionsAtTime(targetCamId, currentTime) : frozenVisibleNow;
+        } else {
+          const extracted = await extractFrameForTimestampNonDisruptive({
+            sourceUrl: targetCamObj?.sourceUrl,
+            clipHash: activeClipHash,
+            targetSec: reqTs,
+            knownDurationSec,
+          });
+          if (extracted.ok && extracted.frameBase64 && typeof extracted.actualTimeSec === 'number') {
+            frameBase64 = extracted.frameBase64;
+            currentTime = Number(extracted.actualTimeSec.toFixed(2));
+            visibleNow = targetCamId
+              ? videoAnalysisService.getDetectionsAtTime(targetCamId, currentTime)
+              : [];
+          } else {
+            frameBase64 = undefined;
+            currentTime = extracted.outOfRange ? undefined : reqTs;
+            visibleNow = !extracted.outOfRange && targetCamId
+              ? videoAnalysisService.getDetectionsAtTime(targetCamId, reqTs)
+              : [];
+          }
+        }
+      } else if (queryClass.intent === 'follow_up_correction') {
+        // Never blindly attach an unrelated live still frame on a generic follow-up correction
+        frameBase64 = undefined;
+        motionFrameBase64 = undefined;
+        currentTime = undefined;
+        visibleNow = [];
+      } else if (queryClass.intent === 'whole_clip') {
+        const wantsVisualOverview = /\b(explain|describe|overview|summarize|scene|happening|going on)\b/i.test(text);
+        if (wantsVisualOverview && knownDurationSec > 1.5 && (targetCamObj?.sourceUrl || activeClipHash)) {
+          const sampled = await sampleWholeClipFramesNonDisruptive({
+            sourceUrl: targetCamObj?.sourceUrl,
+            clipHash: activeClipHash,
+            durationSec: knownDurationSec,
+          });
+          if (sampled.length > 0) {
+            sampledFrames = sampled;
+          }
+        }
+        frameBase64 = undefined;
+        motionFrameBase64 = undefined;
+      } else {
+        // current_frame or general_telemetry: use exact frozen snapshot captured at submission
+        frameBase64 = frozenFrameBase64;
+        motionFrameBase64 = frozenMotionBase64;
+        currentTime = Number(frozenCurrentTime.toFixed(2));
+      }
+
+      // 3. Prepare clean conversation history excluding welcome banners & blank placeholders
       const historyPayload = messages
-        .filter((m) => m.id !== 'welcome-msg')
+        .filter((m) => !isWelcomeChatMessage(m) && m.sender !== 'system' && Boolean(m.text && m.text.trim()))
         .slice(-10)
         .map((m) => ({
           sender: m.sender,
           text: m.text,
         }));
 
-      // 3. Prepare structured telemetry context
-      const storedPlates = plateRecords || loadStoredPlateRecords();
-      const allZones = cameras.flatMap((c) => c.zones || []);
+      // 4. Send validated camera/analysis identifiers + frozen/aligned telemetry snapshot
+      const allZones = targetCamObj?.zones || cameras.flatMap((c) => c.zones || []);
 
-      const sharedState = entityStore.getCameraState(targetCamId);
-      const visibleNow = frameSnapshot?.trackedObjects || sharedState?.visibleEntitiesNow || [];
-      const clipTotal = frameSnapshot?.clipTotalEntities || sharedState?.cumulativeUniqueEntities || [];
-      const currentTime = frameSnapshot?.currentTime ?? sharedState?.videoTime ?? 0;
+      const scopedAlerts = targetCamId
+        ? alerts.filter((a) => !a.cameraId || a.cameraId === targetCamId).slice(0, 20)
+        : alerts.slice(0, 20);
 
       const contextPayload = {
-        cameras: cameras.map((c) => ({ id: c.id, name: c.name, status: c.status, zones: c.zones })),
-        alerts: alerts.slice(0, 20),
+        cameraId: targetCamId,
+        analysisId: activeAnalysisId,
+        clipHash: activeClipHash,
+        cameras: cameras.map((c) => ({
+          id: c.id,
+          name: c.name,
+          status: c.status,
+          zones: c.zones,
+          fileName: (c as any).fileName,
+        })),
+        alerts: scopedAlerts,
         entities: visibleNow,
-        clipTotalEntities: clipTotal,
-        plates: storedPlates.slice(0, 20),
         zones: allZones,
         videoTime: currentTime,
       };
@@ -509,7 +945,12 @@ Ask me anything or pick a quick command to begin:`,
           attachedTrackId,
           cameraId: targetCamId,
           cameraName: targetCamName,
+          analysisId: activeAnalysisId,
+          clipHash: activeClipHash,
           currentTime,
+          requestedTimestampSec: queryClass.requestedTimestampSec,
+          queryIntent: queryClass.intent,
+          sampledFrames,
           context: contextPayload,
           stream: true,
         }),
@@ -521,9 +962,17 @@ Ask me anything or pick a quick command to begin:`,
         const decoder = new TextDecoder();
         let accumulatedText = '';
         let streamDone = false;
-        let finalSource: 'gemini' | 'fallback' = 'gemini';
+        let finalSource: AIChatMessage['source'] = 'gemini';
+        let finalProvider: string | undefined = undefined;
         let finalModel: string | undefined = undefined;
         let finalReason: string | undefined = undefined;
+        let finalLatencyMs: number | undefined = undefined;
+        let finalFrameTimestampSec: number | null | undefined = undefined;
+        let finalRequestedTimestampSec: number | null | undefined = queryClass.requestedTimestampSec;
+        let finalSampledTimestampsSec: number[] | undefined = undefined;
+        let finalVisionUsed: boolean | undefined = undefined;
+        let finalFailureCategory: string | undefined = undefined;
+        let finalErrorMessage: string | undefined = undefined;
         let buffer = '';
 
         while (!streamDone) {
@@ -544,8 +993,31 @@ Ask me anything or pick a quick command to begin:`,
                 accumulatedText += parsed.text;
               }
               if (parsed.source) finalSource = parsed.source;
+              if (parsed.provider) finalProvider = parsed.provider;
               if (parsed.model) finalModel = parsed.model;
               if (parsed.reason) finalReason = parsed.reason;
+              if (typeof parsed.latencyMs === 'number') finalLatencyMs = parsed.latencyMs;
+              if (parsed.frameTimestampSec !== undefined) finalFrameTimestampSec = parsed.frameTimestampSec;
+              if (parsed.requestedTimestampSec !== undefined) finalRequestedTimestampSec = parsed.requestedTimestampSec;
+              if (Array.isArray(parsed.sampledTimestampsSec)) finalSampledTimestampsSec = parsed.sampledTimestampsSec;
+              if (typeof parsed.visionUsed === 'boolean') finalVisionUsed = parsed.visionUsed;
+              if (parsed.failureCategory) finalFailureCategory = parsed.failureCategory;
+              if (parsed.errorMessage) finalErrorMessage = parsed.errorMessage;
+              if (parsed.providerStatus && parsed.source !== 'validation') {
+                const nextState = mapServerProviderState({
+                  providerStatus: parsed.providerStatus,
+                  verified: parsed.providerStatus === 'CONNECTED',
+                  hasKey: parsed.providerStatus !== 'NOT_CONFIGURED',
+                });
+                setCopilotStatus((prev) => ({
+                  ...prev,
+                  online: nextState === 'online',
+                  state: nextState,
+                  providerStatus: parsed.providerStatus,
+                  model: finalModel || prev.model,
+                  reason: parsed.errorMessage || prev.reason,
+                }));
+              }
               if (parsed.done) {
                 streamDone = true;
               }
@@ -557,8 +1029,16 @@ Ask me anything or pick a quick command to begin:`,
                         ...m,
                         text: accumulatedText,
                         source: finalSource,
+                        provider: finalProvider,
                         model: finalModel,
                         reason: finalReason,
+                        latencyMs: finalLatencyMs,
+                        frameTimestampSec: finalFrameTimestampSec,
+                        requestedTimestampSec: finalRequestedTimestampSec,
+                        sampledTimestampsSec: finalSampledTimestampsSec,
+                        visionUsed: finalVisionUsed,
+                        failureCategory: finalFailureCategory,
+                        errorMessage: finalErrorMessage,
                         isStreaming: !streamDone,
                       }
                     : m
@@ -571,7 +1051,8 @@ Ask me anything or pick a quick command to begin:`,
         }
 
         const cleanAccumulated = accumulatedText.trim();
-        const safeFallbackText = '### 📊 Session Telemetry Summary:\nActive surveillance monitoring. All observed entities, plates, and boundary violations are recorded in the system of record.';
+        const safeFallbackText =
+          'No response received from AI service. Verify Gateway status or ensure video analysis has completed.';
 
         setMessages((prev) =>
           prev.map((m) =>
@@ -580,19 +1061,36 @@ Ask me anything or pick a quick command to begin:`,
                   ...m,
                   text: cleanAccumulated || safeFallbackText,
                   source: finalSource,
+                  provider: finalProvider,
                   model: finalModel,
                   reason: finalReason,
+                  latencyMs: finalLatencyMs,
+                  frameTimestampSec: finalFrameTimestampSec,
+                  requestedTimestampSec: finalRequestedTimestampSec,
+                  sampledTimestampsSec: finalSampledTimestampsSec,
+                  visionUsed: finalVisionUsed,
+                  failureCategory: finalFailureCategory,
+                  errorMessage: finalErrorMessage,
                   isStreaming: false,
                 }
               : m
           )
         );
       } else {
-        // Fallback for non-streaming or error JSON payload
+        // Fallback for non-streaming or explicit error JSON payload
         const data = await res.json().catch(() => ({}));
         const rawText = (data.text || '').trim();
-        const responseText = rawText || '### 📊 Session Telemetry Summary:\nActive surveillance monitoring. All observed entities, plates, and boundary violations are recorded in the system of record.';
-        const source = data.source === 'gemini' ? 'gemini' : 'fallback';
+        const errorDetail =
+          data.message || data.error || (!res.ok ? `Gateway returned HTTP ${res.status}` : '');
+        const responseText =
+          rawText ||
+          (errorDetail
+            ? `Analysis Context Error: ${errorDetail}`
+            : 'Completed analysis data is not available for this video yet. Please finish video analysis before requesting a scene summary.');
+        const source: AIChatMessage['source'] =
+          data.source === 'gemini' || data.source === 'openai_compatible' || data.source === 'anthropic' || data.source === 'validation'
+            ? data.source
+            : 'fallback';
         setMessages((prev) =>
           prev.map((m) =>
             m.id === aiMsgId
@@ -600,8 +1098,16 @@ Ask me anything or pick a quick command to begin:`,
                   ...m,
                   text: responseText,
                   source,
+                  provider: data.provider,
                   model: data.model,
-                  reason: data.reason,
+                  reason: data.reason || data.error,
+                  latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined,
+                  frameTimestampSec: data.frameTimestampSec !== undefined ? data.frameTimestampSec : undefined,
+                  requestedTimestampSec: data.requestedTimestampSec !== undefined ? data.requestedTimestampSec : queryClass.requestedTimestampSec,
+                  sampledTimestampsSec: Array.isArray(data.sampledTimestampsSec) ? data.sampledTimestampsSec : undefined,
+                  visionUsed: data.visionUsed,
+                  failureCategory: data.failureCategory || data.providerStatus,
+                  errorMessage: data.errorMessage || errorDetail || undefined,
                   isStreaming: false,
                 }
               : m
@@ -612,8 +1118,8 @@ Ask me anything or pick a quick command to begin:`,
       console.warn('AI endpoint communication notice:', networkErr);
       const isGatewayDown = networkErr?.message?.includes('Failed to fetch') || networkErr?.message?.includes('NetworkError') || !navigator.onLine;
       const errorMsg = isGatewayDown
-        ? '⚠️ **Gateway Unreachable**: The gateway service (port 3000) is currently offline or disconnected. IBVAP is operating in autonomous offline telemetry mode.'
-        : '### 📊 Local Telemetry Summary:\nOperating in offline mode. License plate, track, and virtual fence detections remain fully operational locally.';
+        ? '⚠️ **Gateway Unreachable**: The gateway service (port 3000) is currently offline or disconnected.'
+        : `⚠️ **Copilot Request Failed**: ${networkErr?.message || 'Unable to reach Gateway service.'}`;
 
       setMessages((prev) =>
         prev.map((m) =>
@@ -878,13 +1384,15 @@ Ask me anything or pick a quick command to begin:`,
             className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-mono font-medium border cursor-pointer hover:brightness-110 active:scale-95 transition-all shadow-xs ${
               copilotStatus.state === 'online'
                 ? 'bg-emerald-950/60 border-emerald-800 text-emerald-300 hover:border-emerald-600'
-                : copilotStatus.state === 'starting_up'
+                : copilotStatus.state === 'starting_up' || copilotStatus.state === 'configuring'
                 ? 'bg-blue-950/60 border-blue-800 text-blue-300 hover:border-blue-600'
                 : copilotStatus.state === 'invalid_key'
                 ? 'bg-rose-950/60 border-rose-800 text-rose-300 hover:border-rose-600'
-                : copilotStatus.state === 'gateway_down'
+                : copilotStatus.state === 'gateway_down' || copilotStatus.state === 'network_error' || copilotStatus.state === 'timeout'
                 ? 'bg-red-950/60 border-red-800 text-red-300 hover:border-red-600'
-                : copilotStatus.state === 'gemini_error'
+                : copilotStatus.state === 'quota_exceeded' ||
+                  copilotStatus.state === 'model_unavailable' ||
+                  copilotStatus.state === 'inference_failed'
                 ? 'bg-purple-950/60 border-purple-800 text-purple-300 hover:border-purple-600'
                 : 'bg-amber-950/60 border-amber-800 text-amber-300 hover:border-amber-600'
             }`}
@@ -894,9 +1402,9 @@ Ask me anything or pick a quick command to begin:`,
               className={`h-2 w-2 rounded-full ${
                 copilotStatus.state === 'online'
                   ? 'bg-emerald-400 animate-ping'
-                  : copilotStatus.state === 'starting_up'
+                  : copilotStatus.state === 'starting_up' || copilotStatus.state === 'configuring'
                   ? 'bg-blue-400 animate-pulse'
-                  : copilotStatus.state === 'gateway_down'
+                  : copilotStatus.state === 'gateway_down' || copilotStatus.state === 'network_error' || copilotStatus.state === 'timeout'
                   ? 'bg-red-400'
                   : 'bg-amber-400'
               }`}
@@ -908,10 +1416,20 @@ Ask me anything or pick a quick command to begin:`,
                 ? 'Gateway Down'
                 : copilotStatus.state === 'starting_up'
                 ? 'Starting Up...'
+                : copilotStatus.state === 'configuring'
+                ? 'Configuring Gemini...'
                 : copilotStatus.state === 'invalid_key'
                 ? 'Offline mode: Invalid API Key'
-                : copilotStatus.state === 'gemini_error'
-                ? 'Offline mode: Gemini Error'
+                : copilotStatus.state === 'quota_exceeded'
+                ? 'Offline mode: Quota Exceeded'
+                : copilotStatus.state === 'network_error'
+                ? 'Offline mode: Network Error'
+                : copilotStatus.state === 'model_unavailable'
+                ? 'Offline mode: Model Unavailable'
+                : copilotStatus.state === 'timeout'
+                ? 'Offline mode: Verification Timed Out'
+                : copilotStatus.state === 'inference_failed'
+                ? 'Offline mode: Inference Failed'
                 : 'Offline mode: No API Key'}
             </span>
             <Key className="h-3 w-3 opacity-60 ml-0.5" />
@@ -980,6 +1498,42 @@ Ask me anything or pick a quick command to begin:`,
             </span>
           )}
         </button>
+
+        <div className="ml-auto flex items-center gap-2 pr-3">
+          {cameras.length > 0 && activeCamera && (
+            <div className="flex items-center gap-1.5 text-[11px] font-mono text-neutral-400">
+              {cameras.length > 1 ? (
+                <select
+                  id="copilot-camera-select"
+                  value={activeCamera.id}
+                  onChange={(e) => setSelectedCameraId(e.target.value)}
+                  className="rounded border border-neutral-800 bg-neutral-900 px-2 py-0.5 text-[11px] text-neutral-200 focus:border-amber-500 focus:outline-none"
+                  title="Select active camera/clip for Copilot scope"
+                >
+                  {cameras.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="hidden sm:inline rounded border border-neutral-800 bg-neutral-900/70 px-2 py-0.5 text-[10px] text-neutral-300">
+                  Scope: {activeCamera.name}
+                </span>
+              )}
+            </div>
+          )}
+          <button
+            id="copilot-clear-chat-btn"
+            type="button"
+            onClick={handleClearChat}
+            className="flex items-center gap-1 text-[11px] text-neutral-400 hover:text-amber-400 hover:bg-neutral-900 px-2 py-1 rounded transition-colors"
+            title="Start clean conversation session"
+          >
+            <RotateCcw className="h-3 w-3" />
+            New Session
+          </button>
+        </div>
       </div>
 
       {/* 3. Main Workspace Area depending on SubTab */}
@@ -1011,6 +1565,9 @@ Ask me anything or pick a quick command to begin:`,
             >
               {messages.map((msg) => {
                 const isAi = msg.sender === 'ai';
+                const isWelcome = isWelcomeChatMessage(msg);
+                const isOnlineProviderSource =
+                  msg.source === 'gemini' || msg.source === 'openai_compatible' || msg.source === 'anthropic';
 
                 return (
                   <div
@@ -1052,24 +1609,95 @@ Ask me anything or pick a quick command to begin:`,
 
                       {/* AI Engine & Fallback Status Badge */}
                       {isAi && (
-                        <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-neutral-800/80">
-                          <div className="flex items-center gap-1.5">
-                            {msg.source === 'gemini' ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-2 pb-1.5 border-b border-neutral-800/80">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {isWelcome ? (
+                              copilotStatus.online ? (
+                                <span className="inline-flex items-center gap-1 rounded bg-emerald-950/80 border border-emerald-700/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                  <Sparkles className="h-2.5 w-2.5 text-emerald-400" />
+                                  <span>
+                                    {copilotStatus.provider === 'openai_compatible'
+                                      ? 'AI Provider'
+                                      : copilotStatus.provider === 'anthropic'
+                                        ? 'Claude AI'
+                                        : 'Gemini AI'}{' '}
+                                    {copilotStatus.model ? `(${copilotStatus.model})` : ''} • Online
+                                  </span>
+                                </span>
+                              ) : copilotStatus.state === 'gateway_down' ? (
+                                <span className="inline-flex items-center gap-1 rounded bg-red-950/80 border border-red-700/60 px-2 py-0.5 text-[10px] font-semibold text-red-300">
+                                  <WifiOff className="h-2.5 w-2.5 text-red-400" />
+                                  <span>Gateway Down</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded bg-amber-950/80 border border-amber-700/60 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                                  <Bot className="h-2.5 w-2.5 text-amber-400" />
+                                  <span>
+                                    Offline Mode • {copilotStatus.state === 'no_api_key' ? 'No API Key' : copilotStatus.providerStatus || 'Provider Offline'}
+                                  </span>
+                                </span>
+                              )
+                            ) : msg.source === 'validation' ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-cyan-950/80 border border-cyan-700/60 px-2 py-0.5 text-[10px] font-semibold text-cyan-300">
+                                <Clock className="h-2.5 w-2.5 text-cyan-400" />
+                                <span>Timestamp / Context Check</span>
+                              </span>
+                            ) : isOnlineProviderSource ? (
                               <span
                                 className="inline-flex items-center gap-1 rounded bg-emerald-950/80 border border-emerald-700/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-300"
-                                title={`Grounded by Gemini Multimodal API (${msg.model || 'gemini-3.8-flash'})`}
+                                title={`Provider: ${msg.provider || 'Gemini'} | Model: ${msg.model || 'verified'}`}
                               >
                                 <Sparkles className="h-2.5 w-2.5 text-emerald-400" />
-                                <span>Gemini AI {msg.model ? `(${msg.model})` : ''}</span>
+                                <span>
+                                  {msg.provider === 'openai_compatible'
+                                    ? 'AI Provider'
+                                    : msg.provider === 'anthropic'
+                                      ? 'Claude AI'
+                                      : 'Gemini AI'}{' '}
+                                  {msg.model ? `(${msg.model})` : ''}
+                                </span>
+                                <span className="text-emerald-400/80">• Online</span>
                               </span>
                             ) : (
                               <span
                                 className="inline-flex items-center gap-1 rounded bg-amber-950/80 border border-amber-700/60 px-2 py-0.5 text-[10px] font-semibold text-amber-300"
-                                title={`Grounded by Local Heuristic Engine (${msg.reason || 'telemetry'})`}
+                                title={`Grounded by Offline Fallback Engine (${msg.failureCategory || msg.reason || 'telemetry'})`}
                               >
                                 <Bot className="h-2.5 w-2.5 text-amber-400" />
-                                <span>Local Heuristic Fallback {msg.reason ? `• ${msg.reason}` : ''}</span>
+                                <span>
+                                  Offline Mode • Local Fallback{' '}
+                                  {msg.failureCategory && msg.failureCategory !== 'NOT_CONFIGURED'
+                                    ? `• ${msg.failureCategory}`
+                                    : msg.reason
+                                      ? `• ${msg.reason}`
+                                      : ''}
+                                </span>
                               </span>
+                            )}
+                            {typeof msg.latencyMs === 'number' && (
+                              <span
+                                data-testid="copilot-latency-badge"
+                                className="rounded bg-neutral-900 border border-neutral-800 px-1.5 py-0.5 font-mono text-[10px] text-neutral-300"
+                              >
+                                {msg.latencyMs}ms
+                              </span>
+                            )}
+                            {Array.isArray(msg.sampledTimestampsSec) && msg.sampledTimestampsSec.length > 1 ? (
+                              <span
+                                data-testid="copilot-frame-ts-badge"
+                                className="rounded bg-neutral-900 border border-neutral-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300"
+                              >
+                                Sampled {msg.sampledTimestampsSec.map((t) => `${t.toFixed(1)}s`).join(', ')}
+                              </span>
+                            ) : (
+                              typeof msg.frameTimestampSec === 'number' && (
+                                <span
+                                  data-testid="copilot-frame-ts-badge"
+                                  className="rounded bg-neutral-900 border border-neutral-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300"
+                                >
+                                  Frame {msg.frameTimestampSec.toFixed(1)}s
+                                </span>
+                              )
                             )}
                           </div>
                           <span className="font-mono text-[10px] text-neutral-500">
@@ -1092,16 +1720,55 @@ Ask me anything or pick a quick command to begin:`,
                         </div>
                       )}
 
-                      {/* Prominent 'Set API key' button on offline fallback */}
-                      {isAi && msg.source === 'fallback' && msg.id !== 'welcome-msg' && (
+                      {/* Action controls ONLY on actual offline fallback messages (or when key truly absent & offline) */}
+                      {isAi && !isWelcome && msg.source === 'fallback' && (
                         <div className="mt-3 pt-2.5 border-t border-neutral-800 flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] text-neutral-400">Gemini vision key required for visual multimodal reasoning</span>
+                          <span className="text-[11px] text-neutral-400">
+                            {msg.errorMessage
+                              ? `${msg.failureCategory || 'INFERENCE_FAILED'}: ${msg.errorMessage}`
+                              : copilotStatus.online
+                                ? 'Offline fallback served for this message.'
+                                : 'Gemini vision key required for online multimodal visual reasoning'}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {msg.retryQuery && (
+                              <button
+                                type="button"
+                                data-testid="copilot-message-retry-btn"
+                                onClick={() => handleExecuteQuery(msg.retryQuery)}
+                                disabled={isProcessing}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50"
+                              >
+                                <RefreshCw className="h-3 w-3" />
+                                <span>Retry</span>
+                              </button>
+                            )}
+                            {!copilotStatus.online && (
+                              <button
+                                type="button"
+                                data-testid="copilot-fallback-set-key-btn"
+                                id="copilot-fallback-set-key-btn"
+                                onClick={handleOpenKeyModal}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 px-3 py-1 text-xs font-semibold shadow-sm transition-colors"
+                              >
+                                <Key className="h-3 w-3" />
+                                <span>Set API key</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                      {isAi && isWelcome && !copilotStatus.online && copilotStatus.state === 'no_api_key' && (
+                        <div className="mt-3 pt-2.5 border-t border-neutral-800 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-neutral-400">
+                            Gemini vision key required for online multimodal visual reasoning
+                          </span>
                           <button
                             type="button"
                             data-testid="copilot-fallback-set-key-btn"
                             id="copilot-fallback-set-key-btn"
                             onClick={handleOpenKeyModal}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 px-3 py-1 text-xs font-semibold shadow-sm transition-colors shrink-0"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 px-3 py-1 text-xs font-semibold shadow-sm transition-colors"
                           >
                             <Key className="h-3 w-3" />
                             <span>Set API key</span>
@@ -1171,7 +1838,7 @@ Ask me anything or pick a quick command to begin:`,
                             minute: '2-digit',
                           })}
                         </div>
-                        {isAi && msg.id !== 'welcome-msg' && (
+                        {isAi && !isWelcome && (
                           <button
                             type="button"
                             onClick={() => {
@@ -1480,17 +2147,17 @@ Ask me anything or pick a quick command to begin:`,
               <button
                 type="button"
                 id="close-key-modal-btn"
-                onClick={() => setIsKeyModalOpen(false)}
+                onClick={handleCancelKeyModal}
                 className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-800 hover:text-white transition-colors"
-                title="Close"
+                title={keyModalLoading ? 'Cancel verification and close' : 'Close'}
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
             {/* Current Status Pill */}
-            <div className="mt-4 flex items-center justify-between rounded-xl bg-neutral-950 p-3 border border-neutral-800 text-xs">
-              <span className="text-neutral-400">Current Status:</span>
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-neutral-950 p-3 border border-neutral-800 text-xs">
+              <span className="text-neutral-400">Provider Status ({copilotStatus.providerStatus || 'NOT_CONFIGURED'}):</span>
               <div className="flex items-center gap-2">
                 <span
                   className={`h-2 w-2 rounded-full ${
@@ -1511,7 +2178,11 @@ Ask me anything or pick a quick command to begin:`,
                 <button
                   key={prov}
                   type="button"
-                  onClick={() => setSelectedProvider(prov)}
+                  onClick={() => {
+                    setSelectedProvider(prov);
+                    setKeyModalError(null);
+                    void fetchAvailableModels(false, prov);
+                  }}
                   className={`flex-1 rounded-lg py-1.5 font-medium transition-all ${
                     selectedProvider === prov
                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
@@ -1529,16 +2200,9 @@ Ask me anything or pick a quick command to begin:`,
 
             {selectedProvider === 'gemini' && (
               <p className="mt-3 text-xs text-neutral-300 leading-relaxed">
-                Create an API key at{' '}
-                <a
-                  href="https://aistudio.google.com/apikey"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-amber-400 hover:underline inline-flex items-center gap-0.5"
-                >
-                  aistudio.google.com/apikey
-                </a>
-                . The key is verified with a minimal probe call and held in server memory. It is never logged or exposed in browser bundles.
+                Paste an API key from Google AI Studio (both <code className="text-neutral-200">AQ...</code> and{' '}
+                <code className="text-neutral-200">AIza...</code> keys supported). Key validation discovers compatible
+                models and runs a minimal 1-token inference probe before marking Gemini Online.
               </p>
             )}
 
@@ -1620,6 +2284,43 @@ Ask me anything or pick a quick command to begin:`,
                 </div>
               )}
 
+              {selectedProvider === 'gemini' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label htmlFor="gemini-model-select" className="block text-xs font-semibold text-neutral-300">
+                      Discovered Gemini Model
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => fetchAvailableModels(true, 'gemini')}
+                      disabled={modelsLoading}
+                      className="text-[11px] text-amber-400 hover:underline disabled:opacity-50"
+                    >
+                      {modelsLoading ? 'Refreshing...' : 'Refresh models'}
+                    </button>
+                  </div>
+                  {discoveredModels.length > 0 ? (
+                    <select
+                      id="gemini-model-select"
+                      value={providerModel || discoveredModels[0]?.id || ''}
+                      onChange={(e) => handleSelectModel(e.target.value)}
+                      disabled={keyModalLoading}
+                      className="w-full rounded-xl border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs font-mono text-neutral-100 focus:border-amber-500 focus:outline-none"
+                    >
+                      {discoveredModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id} {m.recommended ? '(Recommended)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p className="rounded-xl border border-neutral-800 bg-neutral-950 px-3 py-2 text-[11px] text-neutral-400">
+                      {modelsError || 'Compatible Gemini models will be discovered automatically when you verify your key.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
               <div>
                 <label htmlFor="gemini-api-key-input" className="block text-xs font-semibold text-neutral-300 mb-1.5">
                   {selectedProvider === 'gemini'
@@ -1633,11 +2334,12 @@ Ask me anything or pick a quick command to begin:`,
                     id="gemini-api-key-input"
                     data-testid="gemini-key-input"
                     type={showKeySecret ? 'text' : 'password'}
+                    autoComplete="off"
                     value={keyInputValue}
                     onChange={(e) => setKeyInputValue(e.target.value)}
                     placeholder={
                       selectedProvider === 'gemini'
-                        ? 'AIzaSy...'
+                        ? 'Paste Gemini key (AQ... or AIza...)'
                         : selectedProvider === 'anthropic'
                         ? 'sk-ant-...'
                         : 'sk-...'
@@ -1647,6 +2349,7 @@ Ask me anything or pick a quick command to begin:`,
                   />
                   <button
                     type="button"
+                    data-testid="toggle-key-visibility-btn"
                     onClick={() => setShowKeySecret(!showKeySecret)}
                     className="absolute right-3 top-2.5 text-neutral-400 hover:text-neutral-200"
                     title={showKeySecret ? 'Hide Key' : 'Show Key'}
@@ -1656,21 +2359,14 @@ Ask me anything or pick a quick command to begin:`,
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  id="remember-key-checkbox"
-                  checked={rememberKey}
-                  onChange={(e) => setRememberKey(e.target.checked)}
-                  className="h-4 w-4 rounded border-neutral-700 bg-neutral-950 text-amber-500 focus:ring-amber-500"
-                />
-                <label htmlFor="remember-key-checkbox" className="text-xs text-neutral-400 select-none cursor-pointer">
-                  Remember on this machine (saves locally to gitignored <code className="text-neutral-300">gateway/.env.local</code>)
-                </label>
+              <div className="rounded-xl border border-neutral-800 bg-neutral-950/70 px-3 py-2 text-[11px] text-neutral-400">
+                {keyModalLoading
+                  ? 'Discovering compatible Gemini models (max 10s) and probing real inference (max 25s total). Click Cancel anytime to abort.'
+                  : 'Held in Gateway server memory only (never written to PostgreSQL, localStorage, or .env files). Re-enter your key whenever the backend restarts.'}
               </div>
 
               <div className="mt-2 flex items-center justify-between border-t border-neutral-800 pt-4">
-                {copilotStatus.online ? (
+                {(copilotStatus.online || copilotStatus.hasKey || copilotStatus.hasGeminiKey) ? (
                   <button
                     type="button"
                     id="remove-gemini-key-btn"
@@ -1688,10 +2384,11 @@ Ask me anything or pick a quick command to begin:`,
                 <div className="flex items-center gap-2.5">
                   <button
                     type="button"
-                    onClick={() => setIsKeyModalOpen(false)}
+                    id="cancel-gemini-key-btn"
+                    onClick={handleCancelKeyModal}
                     className="rounded-xl border border-neutral-700 bg-neutral-800 px-4 py-2 text-xs font-semibold text-neutral-300 hover:bg-neutral-700 transition-colors"
                   >
-                    Cancel
+                    {keyModalLoading ? 'Cancel Verification' : 'Cancel'}
                   </button>
                   <button
                     type="submit"

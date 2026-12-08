@@ -5,6 +5,7 @@
  */
 
 const { spawn, execSync } = require('child_process');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 
@@ -14,6 +15,10 @@ const AWIROS_DIR = path.join(ROOT_DIR, 'awiros-service');
 const CORE_DIR = path.join(ROOT_DIR, 'core-service');
 const GATEWAY_DIR = path.join(ROOT_DIR, 'gateway');
 const FRONTEND_DIR = path.join(ROOT_DIR, 'frontend');
+const STOP_SIGNAL_FILE = path.join(ROOT_DIR, '.cache', 'stop.signal');
+if (fs.existsSync(STOP_SIGNAL_FILE)) {
+  try { fs.unlinkSync(STOP_SIGNAL_FILE); } catch {}
+}
 
 console.log('====================================================');
 console.log('      IBVAP POLYGLOT MULTI-SERVICE LAUNCHER        ');
@@ -133,10 +138,13 @@ function startProcess(name, cmd, args, cwd, env = {}) {
 
   p.on('exit', (code) => {
     console.log(`[${name}] exited with code ${code}`);
+    if (fs.existsSync(STOP_SIGNAL_FILE)) {
+      isShuttingDown = true;
+    }
     if (code !== 0 && !isShuttingDown) {
       console.log(`[Launcher] Auto-restarting crashed service ${name} in 1.5s...`);
       setTimeout(() => {
-        if (!isShuttingDown) {
+        if (!isShuttingDown && !fs.existsSync(STOP_SIGNAL_FILE)) {
           startProcess(name, cmd, args, cwd, env);
         }
       }, 1500);
@@ -149,14 +157,23 @@ function startProcess(name, cmd, args, cwd, env = {}) {
 
 // 2. Launch Services
 console.log('Starting services in background...');
+const isProduction = process.argv.includes('--prod') || process.env.NODE_ENV === 'production';
+const sharedServiceToken =
+  process.env.SERVICE_TOKEN &&
+  process.env.SERVICE_TOKEN !== 'ibvap-internal-secret-token-change-in-prod'
+    ? process.env.SERVICE_TOKEN
+    : `ibvap-svc-${crypto.randomBytes(24).toString('hex')}`;
 
 // Awiros ANPR-OCR Service (Port 8001)
 const awirosPython = process.platform === 'win32'
   ? path.join(AWIROS_DIR, '.venv', 'Scripts', 'python.exe')
   : path.join(AWIROS_DIR, '.venv', 'bin', 'python');
 
-if (fs.existsSync(awirosPython)) {
-  startProcess('awiros-service', awirosPython, ['-m', 'uvicorn', 'main:app', '--host', '0.0.0.0', '--port', '8001'], AWIROS_DIR);
+const hasAwiros = fs.existsSync(awirosPython);
+if (hasAwiros) {
+  startProcess('awiros-service', awirosPython, ['-m', 'uvicorn', 'main:app', '--host', '0.0.0.0', '--port', '8001'], AWIROS_DIR, {
+    SERVICE_TOKEN: sharedServiceToken,
+  });
 } else {
   console.log('[Launcher] Note: awiros-service venv not found; running with fallback OCR.');
 }
@@ -166,10 +183,14 @@ const uvicornCmd = process.platform === 'win32'
   ? path.join(AI_DIR, '.venv', 'Scripts', 'uvicorn.exe')
   : path.join(AI_DIR, '.venv', 'bin', 'uvicorn');
 
+const aiEnv = {
+  SERVICE_TOKEN: sharedServiceToken,
+  ...(isProduction ? { ENVIRONMENT: 'production' } : {}),
+};
 if (fs.existsSync(uvicornCmd)) {
-  startProcess('ai-service', uvicornCmd, ['app.main:app', '--host', '0.0.0.0', '--port', '8000'], AI_DIR);
+  startProcess('ai-service', uvicornCmd, ['app.main:app', '--host', '0.0.0.0', '--port', '8000'], AI_DIR, aiEnv);
 } else {
-  startProcess('ai-service', pythonCmd, ['-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8000'], AI_DIR);
+  startProcess('ai-service', pythonCmd, ['-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8000'], AI_DIR, aiEnv);
 }
 
 // Core-Service (Port 8080)
@@ -177,28 +198,30 @@ const jarPath = path.join(CORE_DIR, 'target', 'core-service-0.1.0.jar');
 const envForCore = {
   JAVA_HOME: jdkHome,
   PATH: `${path.join(jdkHome, 'bin')}${path.delimiter}${path.join(process.env.USERPROFILE || process.env.HOME || '', '.maven', 'apache-maven-3.9.9', 'bin')}${path.delimiter}${process.env.PATH}`,
+  SPRING_PROFILES_ACTIVE: isProduction ? 'prod' : 'dev',
+  IBVAP_DB_ALLOW_H2_FALLBACK: 'false',
+  SERVICE_TOKEN: sharedServiceToken,
 };
 
 if (fs.existsSync(jarPath)) {
-  startProcess('core-service', javaCmd, ['-jar', jarPath, '--server.port=8080'], CORE_DIR, envForCore);
+  startProcess('core-service', javaCmd, ['-jar', jarPath, '--server.port=8080', '--ibvap.db.allow-h2-fallback=false'], CORE_DIR, envForCore);
 } else {
   const mvnwCmd = process.platform === 'win32' ? '.\\mvnw.cmd' : './mvnw';
-  startProcess('core-service', mvnwCmd, ['spring-boot:run'], CORE_DIR, envForCore);
+  startProcess('core-service', mvnwCmd, ['spring-boot:run', '-Dspring-boot.run.arguments=--ibvap.db.allow-h2-fallback=false'], CORE_DIR, envForCore);
 }
 
 // Gateway + Frontend (Port 3000)
-const isProduction = process.argv.includes('--prod') || process.env.NODE_ENV === 'production';
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 if (isProduction) {
   console.log('[Launcher] Starting Gateway in PRODUCTION mode (serving pre-built frontend/dist)');
   const gatewayDist = path.join(GATEWAY_DIR, 'dist', 'server.js');
   if (fs.existsSync(gatewayDist)) {
-    startProcess('gateway', 'node', [gatewayDist], GATEWAY_DIR, { NODE_ENV: 'production' });
+    startProcess('gateway', 'node', [gatewayDist], GATEWAY_DIR, { NODE_ENV: 'production', SERVICE_TOKEN: sharedServiceToken });
   } else {
-    startProcess('gateway', npmCmd, ['--workspace=gateway', 'run', 'start'], ROOT_DIR, { NODE_ENV: 'production' });
+    startProcess('gateway', npmCmd, ['--workspace=gateway', 'run', 'start'], ROOT_DIR, { NODE_ENV: 'production', SERVICE_TOKEN: sharedServiceToken });
   }
 } else {
-  startProcess('gateway', npmCmd, ['--workspace=gateway', 'run', 'dev'], ROOT_DIR);
+  startProcess('gateway', npmCmd, ['--workspace=gateway', 'run', 'dev'], ROOT_DIR, { SERVICE_TOKEN: sharedServiceToken });
 }
 
 // Health readiness checker: waits until gateway (3000), ai-service (8000), and core-service (8080) are healthy
@@ -230,18 +253,20 @@ async function waitForAllServicesReady() {
   let printed = false;
 
   while (Date.now() - startTime < maxWaitMs && !printed) {
-    const [gatewayReady, aiReady, coreReady] = await Promise.all([
+    const [gatewayReady, aiReady, coreReady, awirosReady] = await Promise.all([
       checkHttp('http://127.0.0.1:3000/api/health'),
       checkHttp('http://127.0.0.1:8000/health'),
-      checkHttp('http://127.0.0.1:8080/api/cameras'),
+      checkHttp('http://127.0.0.1:8080/api/health'),
+      hasAwiros ? checkHttp('http://127.0.0.1:8001/health') : Promise.resolve(true),
     ]);
 
-    if (gatewayReady && aiReady && coreReady) {
+    if (gatewayReady && aiReady && coreReady && awirosReady) {
       console.log('\n====================================================');
       console.log('All services ready: http://localhost:3000');
       console.log('  ✓ Gateway:       http://localhost:3000');
       console.log('  ✓ AI-Service:    http://localhost:8000');
-      console.log('  ✓ Core-Service:  http://localhost:8080');
+      console.log('  ✓ Core-Service:  http://localhost:8080 (PostgreSQL)');
+      if (hasAwiros) console.log('  ✓ Awiros-ANPR:   http://localhost:8001');
       console.log('====================================================\n');
       printed = true;
       break;

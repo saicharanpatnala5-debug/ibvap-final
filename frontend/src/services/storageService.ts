@@ -4,6 +4,7 @@ import {
   PlateRegistryRecord,
   AIChatMessage,
 } from '../types';
+import { isExpiredBlobReference, sanitizeHydratedCameraRecord } from './cameraHydration';
 
 export const PIPELINE_SCHEMA_VERSION = 'v8.0.0';
 export const PIPELINE_RUN_ID = 'r8-release-20261115';
@@ -98,21 +99,32 @@ function safeJsonParseVersioned<T>(raw: string | null, fallback: T, keyName?: st
   }
 }
 
-// Clean raw filenames into human-readable camera names
+// Clean raw filenames into readable, distinguishing camera names without collapsing unique dates/times to "Camera 1"
 export function cleanCameraName(rawName: string, fallbackIndex = 1): string {
   if (!rawName || typeof rawName !== 'string') return `Camera ${fallbackIndex}`;
   let clean = rawName.trim();
   clean = clean.replace(/\.(mp4|avi|mov|mkv|webm|m4v|flv|wmv)$/i, '');
-  clean = clean.replace(/^(WhatsApp\s*Video|VID|REC|CCTV|DVR|MOV|DSC|CLIP)[-_\s]*/i, '');
-  clean = clean.replace(/\bat\s*\d{1,2}[.:]\d{2}[.:]\d{2}\s*(?:AM|PM)?/i, '');
-  clean = clean.replace(/\b\d{1,2}[.:]\d{2}[.:]\d{2}\s*(?:AM|PM)?/i, '');
-  clean = clean.replace(/\b\d{4}[-_.]\d{2}[-_.]\d{2}\b/g, '');
-  clean = clean.replace(/\b\d{6,14}\b/g, '');
-  clean = clean.replace(/[-_]+/g, ' ').trim();
-  if (!clean || clean.length < 2 || !/[a-zA-Z]/.test(clean)) {
+  clean = clean.replace(/[_]+/g, ' ');
+  clean = clean.replace(/\bat\b/gi, ' ');
+  clean = clean.replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length < 2 || !/[a-zA-Z0-9]/.test(clean)) {
     return `Camera ${fallbackIndex}`;
   }
-  return clean;
+  return clean.slice(0, 64);
+}
+
+// Ensure intentionally separate uploads with identical base names remain distinctly named
+export function disambiguateCameraName(baseName: string, existingNames: string[]): string {
+  const normalizedBase = baseName.trim() || 'Camera 1';
+  const existingSet = new Set(existingNames.map((n) => n.trim().toLowerCase()));
+  if (!existingSet.has(normalizedBase.toLowerCase())) {
+    return normalizedBase;
+  }
+  let suffix = 2;
+  while (existingSet.has(`${normalizedBase} (${suffix})`.toLowerCase())) {
+    suffix++;
+  }
+  return `${normalizedBase} (${suffix})`;
 }
 
 /**
@@ -167,16 +179,9 @@ export function loadStoredCameras(): CameraFeedItem[] {
     [],
     STORAGE_KEYS.CAMERAS
   );
-  const valid = stored.filter((c) => {
-    if (c.sourceType === 'file' && (!c.sourceUrl || c.sourceUrl.trim() === '')) {
-      return false;
-    }
-    return true;
-  });
-  return valid.map((c) => ({
-    ...c,
-    zones: Array.isArray(c.zones) ? c.zones : [],
-  }));
+  return stored
+    .filter((c) => Boolean(c && c.id))
+    .map((c) => sanitizeHydratedCameraRecord(c, { hydratedFromPersistence: true }));
 }
 
 export function saveStoredCameras(cameras: CameraFeedItem[]) {
@@ -184,8 +189,20 @@ export function saveStoredCameras(cameras: CameraFeedItem[]) {
   try {
     const sanitized = cameras.slice(0, 20).map((c) => ({
       ...c,
-      sourceUrl: c.sourceType === 'stream' ? (c.sourceUrl || '') : (c.sourceUrl && c.sourceUrl.startsWith('blob:') ? '' : (c.sourceUrl || '')),
-      status: c.sourceType === 'file' && c.sourceUrl && c.sourceUrl.startsWith('blob:') ? 'paused' : c.status,
+      sourceUrl:
+        c.sourceType === 'stream'
+          ? c.sourceUrl || ''
+          : isExpiredBlobReference(c.sourceUrl)
+          ? ''
+          : c.sourceUrl || '',
+      status:
+        c.sourceType === 'file' && isExpiredBlobReference(c.sourceUrl)
+          ? 'error'
+          : c.status,
+      healthClassification:
+        c.sourceType === 'file' && isExpiredBlobReference(c.sourceUrl)
+          ? 'RELINK_REQUIRED'
+          : c.healthClassification,
     }));
     localStorage.setItem(STORAGE_KEYS.CAMERAS, wrapWithEnvelope(sanitized));
   } catch (err) {
@@ -266,7 +283,7 @@ export function saveStoredPlateRecords(records: PlateRegistryRecord[], maxItems 
     }
     const sanitized = records.slice(0, maxItems).map((r) => ({
       ...r,
-      cropUrl: typeof r.cropUrl === 'string' && r.cropUrl.length > 50000 ? undefined : r.cropUrl,
+      cropUrl: typeof r.cropUrl === 'string' && r.cropUrl.length > 160000 ? undefined : r.cropUrl,
     }));
     localStorage.setItem(STORAGE_KEYS.PLATES, wrapWithEnvelope(sanitized));
   } catch (err) {
@@ -275,28 +292,58 @@ export function saveStoredPlateRecords(records: PlateRegistryRecord[], maxItems 
 }
 
 // -------------------------------------------------------------
-// AI COPILOT CHAT HISTORY
+// AI COPILOT CHAT HISTORY (Scoped to Video/Camera & Reset-Clean)
 // -------------------------------------------------------------
 
-export function loadStoredChatHistory(): AIChatMessage[] {
+export function getChatStorageKey(scopeKey?: string): string {
+  if (!scopeKey || scopeKey === 'default' || scopeKey === 'all') {
+    return STORAGE_KEYS.CHAT;
+  }
+  const safeScope = scopeKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `ibvap_chat_history_v8_${safeScope}`;
+}
+
+export function loadStoredChatHistory(scopeKey?: string): AIChatMessage[] {
   if (typeof window === 'undefined') return [];
+  const key = getChatStorageKey(scopeKey);
   return safeJsonParseVersioned<AIChatMessage[]>(
-    localStorage.getItem(STORAGE_KEYS.CHAT),
+    localStorage.getItem(key),
     [],
-    STORAGE_KEYS.CHAT
+    key
   );
 }
 
-export function saveStoredChatHistory(messages: AIChatMessage[], maxItems = 40) {
+export function saveStoredChatHistory(messages: AIChatMessage[], scopeKey?: string, maxItems = 40) {
   if (typeof window === 'undefined') return;
   try {
+    const key = getChatStorageKey(scopeKey);
     const sanitized = messages.slice(-maxItems).map((m) => ({
       ...m,
       attachment: m.attachment ? { name: m.attachment.name, type: m.attachment.type, url: '' } : undefined,
     }));
-    localStorage.setItem(STORAGE_KEYS.CHAT, wrapWithEnvelope(sanitized));
+    localStorage.setItem(key, wrapWithEnvelope(sanitized));
   } catch (err) {
     console.warn('[IBVAP Storage] Failed to save chat history:', err);
+  }
+}
+
+export function clearStoredChatHistory(scopeKey?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (scopeKey) {
+      localStorage.removeItem(getChatStorageKey(scopeKey));
+    } else {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('ibvap_chat_history')) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
+    }
+  } catch (err) {
+    console.warn('[IBVAP Storage] Failed to clear chat history:', err);
   }
 }
 

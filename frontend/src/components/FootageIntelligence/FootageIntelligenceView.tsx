@@ -113,7 +113,7 @@ export const FootageIntelligenceView: React.FC<FootageIntelligenceViewProps> = (
     selectedSourceType === 'upload' && customVideoUrl
       ? customVideoUrl
       : selectedSourceType === 'camera'
-      ? cameras.find((c) => c.id === selectedSourceId)?.sourceUrl || SAMPLE_FEED_PRESETS[0].url
+      ? cameras.find((c) => c.id === selectedSourceId)?.sourceUrl || ''
       : SAMPLE_FEED_PRESETS.find((p) => p.id === selectedSourceId)?.url || SAMPLE_FEED_PRESETS[1].url;
 
   // Sync Analysis Data when preset changes
@@ -311,8 +311,8 @@ export const FootageIntelligenceView: React.FC<FootageIntelligenceViewProps> = (
     'What interactions occurred between subjects?',
   ];
 
-  // Highest severity score calculation
-  const maxRisk = Math.max(...analysisResult.flaggedEvents.map((f) => f.riskScore), 45);
+  // Highest severity score calculation (0 when no flagged events exist)
+  const maxRisk = Math.max(...analysisResult.flaggedEvents.map((f) => f.riskScore), 0);
 
   return (
     <div id="footage-intelligence-container" className="flex flex-col h-full bg-neutral-950 text-neutral-100 overflow-y-auto">

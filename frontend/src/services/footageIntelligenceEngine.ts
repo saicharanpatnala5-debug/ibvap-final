@@ -541,7 +541,7 @@ export async function analyzeVideoElement(
   onProgress?: (percent: number, status: string) => void
 ): Promise<FootageAnalysisResult> {
   const duration = Math.max(8, video.duration || 20);
-  const isNight = false;
+  let isNight = false;
 
   onProgress?.(10, 'Initializing surveillance neural model...');
   const model = await getDetectionModel();
@@ -557,8 +557,17 @@ export async function analyzeVideoElement(
     lastSeenSec: number;
     keyframes: IntelligenceKeyframe[];
     maxVelocity: number;
+    confidenceSum: number;
+    detectionCount: number;
     appearance?: any;
   }>();
+
+  let lumSampled = false;
+  const lumCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+  if (lumCanvas) {
+    lumCanvas.width = 64;
+    lumCanvas.height = 36;
+  }
 
   // Save current playback state
   const origTime = video.currentTime;
@@ -583,6 +592,25 @@ export async function analyzeVideoElement(
       const progressPct = Math.round(15 + (i / totalSamples) * 65);
       onProgress?.(progressPct, `Analyzing frame ${i + 1}/${totalSamples} (${formatTimeSec(currentSec)})...`);
 
+      if (!lumSampled && lumCanvas && video.videoWidth > 0 && video.videoHeight > 0) {
+        try {
+          const lCtx = lumCanvas.getContext('2d', { willReadFrequently: true });
+          if (lCtx) {
+            lCtx.drawImage(video, 0, 0, lumCanvas.width, lumCanvas.height);
+            const pixels = lCtx.getImageData(0, 0, lumCanvas.width, lumCanvas.height).data;
+            let lumSum = 0;
+            for (let p = 0; p < pixels.length; p += 4) {
+              lumSum += 0.299 * pixels[p] + 0.587 * pixels[p + 1] + 0.114 * pixels[p + 2];
+            }
+            const avgLum = lumSum / (pixels.length / 4);
+            isNight = avgLum < 45;
+            lumSampled = true;
+          }
+        } catch {
+          // ignore tainted frame luminance check
+        }
+      }
+
       if (model) {
         const rawDetections = await performSurveillanceInference(model, video, isNight);
         const timestampMs = Math.round(currentSec * 1000);
@@ -596,6 +624,8 @@ export async function analyzeVideoElement(
               lastSeenSec: currentSec,
               keyframes: [],
               maxVelocity: t.velocity,
+              confidenceSum: 0,
+              detectionCount: 0,
               appearance: t.appearance,
             });
           }
@@ -603,6 +633,8 @@ export async function analyzeVideoElement(
           const entityRecord = detectedEntitiesMap.get(t.id)!;
           entityRecord.lastSeenSec = currentSec;
           entityRecord.maxVelocity = Math.max(entityRecord.maxVelocity, t.velocity);
+          entityRecord.confidenceSum += typeof t.confidence === 'number' ? t.confidence : 0;
+          entityRecord.detectionCount += 1;
           if (t.appearance && !entityRecord.appearance) {
             entityRecord.appearance = t.appearance;
           }
@@ -639,12 +671,13 @@ export async function analyzeVideoElement(
 
   let entityCounter = 1;
   for (const [id, data] of detectedEntitiesMap.entries()) {
-    const isPerson = data.class === 'person';
-    const isVehicle = ['car', 'truck', 'bus', 'motorcycle'].includes(data.class);
+    const isPerson = data.class === 'person' || data.class === 'pedestrian';
+    const isVehicle = ['car', 'truck', 'bus', 'truck/bus', 'motorcycle', 'two-wheeler', 'three-wheeler', 'auto-rickshaw'].includes(data.class);
     const durationSec = Math.max(1, Math.round(data.lastSeenSec - data.firstSeenSec));
 
     if (durationSec < 1.5 && data.keyframes.length < 2) continue; // Filter transient noise
 
+    const meanConf = data.detectionCount > 0 ? Math.round(data.confidenceSum / data.detectionCount) : 0;
     const label = `${isPerson ? 'Person' : isVehicle ? 'Vehicle' : 'Object'} ${entityCounter.toString().padStart(2, '0')}`;
     const activity: RecognizedActivityType = data.maxVelocity > 32 ? 'running' : 'walking';
 
@@ -654,9 +687,9 @@ export async function analyzeVideoElement(
       type: isPerson ? 'person' : isVehicle ? 'vehicle' : 'object',
       displayLabel: label,
       appearance: data.appearance || {
-        primaryColor: isPerson ? 'Dark Apparel' : 'Silver / Metallic',
-        clothingDescription: isPerson ? 'Neutral civilian apparel' : undefined,
-        vehicleTypeDescription: isVehicle ? 'Passenger Vehicle' : undefined,
+        primaryColor: 'Unknown',
+        clothingDescription: isPerson ? 'Unclassified attire' : undefined,
+        vehicleTypeDescription: isVehicle ? data.class : undefined,
       },
       movementPath: `Entered at ${formatTimeSec(data.firstSeenSec)} → tracked across frame → last observed at ${formatTimeSec(data.lastSeenSec)}`,
       pathWaypoints: data.keyframes.map((kf, idx) => ({
@@ -671,7 +704,7 @@ export async function analyzeVideoElement(
       lastSeenSec: Math.round(data.lastSeenSec),
       formattedTimeRange: `${formatTimeSec(data.firstSeenSec)} – ${formatTimeSec(data.lastSeenSec)}`,
       direction: 'Traversed scene',
-      avgConfidence: 88,
+      avgConfidence: meanConf,
       keyframes: data.keyframes,
     };
 
@@ -686,7 +719,7 @@ export async function analyzeVideoElement(
       startSec: Math.round(data.firstSeenSec),
       endSec: Math.min(Math.round(data.firstSeenSec + 2), Math.round(data.lastSeenSec)),
       formattedRange: `${formatTimeSec(data.firstSeenSec)} – ${formatTimeSec(Math.min(data.firstSeenSec + 2, data.lastSeenSec))}`,
-      confidence: 90,
+      confidence: meanConf,
       reason: 'Crossed entry threshold of camera frame.',
     });
 
@@ -699,8 +732,8 @@ export async function analyzeVideoElement(
         startSec: Math.round(data.firstSeenSec + 1),
         endSec: Math.round(data.lastSeenSec),
         formattedRange: `${formatTimeSec(data.firstSeenSec + 1)} – ${formatTimeSec(data.lastSeenSec)}`,
-        confidence: 89,
-        reason: 'Velocity exceeded standard pedestrian walking speed.',
+        confidence: meanConf,
+        reason: 'Velocity exceeded standard pedestrian walking baseline.',
       });
 
       flaggedEvents.push({
@@ -711,7 +744,7 @@ export async function analyzeVideoElement(
         timestampSec: Math.round(data.firstSeenSec + 1),
         formattedTime: formatTimeSec(data.firstSeenSec + 1),
         severity: 'medium',
-        riskScore: 72,
+        riskScore: Math.min(100, Math.max(30, Math.round(meanConf * 0.8))),
         reason: `Entity exhibited accelerated motion (${Math.round(data.maxVelocity)} px/s).`,
         thresholdCrossed: 'Velocity > 30 px/frame',
         category: 'rapid_movement',
@@ -722,17 +755,12 @@ export async function analyzeVideoElement(
     entityCounter++;
   }
 
-  // Fallback to rich pedestrian dataset if no entities met threshold on synthetic feed
-  if (entities.length === 0) {
-    const fallback = PRESET_INTELLIGENCE_DATA['sample-pedestrian-2'];
-    return {
-      ...fallback,
-      videoName: videoName || fallback.videoName,
-      generatedAt: Date.now(),
-    };
-  }
-
   onProgress?.(100, 'Analysis complete!');
+
+  const sceneSummary =
+    entities.length === 0
+      ? `Automated visual analysis completed across ${formatTimeSec(duration)} (${totalSamples} sampled frames). Zero confirmed tracked entities met persistence thresholds — no events fabricated.`
+      : `Automated neural analysis completed for ${entities.length} tracked entities across ${formatTimeSec(duration)} of surveillance footage. Detected ${activities.length} activity intervals and flagged ${flaggedEvents.length} security events.`;
 
   return {
     videoId: `upload-${Date.now()}`,
@@ -741,7 +769,7 @@ export async function analyzeVideoElement(
     analyzedFps: sampleFps,
     analyzedFramesCount: totalSamples,
     isNightMode: isNight,
-    sceneSummary: `Automated neural analysis completed for ${entities.length} tracked entities across ${formatTimeSec(duration)} of surveillance footage. Detected ${activities.length} activity intervals and flagged ${flaggedEvents.length} potential security events.`,
+    sceneSummary,
     entities,
     activities,
     interactions,
@@ -791,7 +819,9 @@ export function queryFootageIntelligence(
       });
 
       const runnerNames = runners.map((r) => r.displayLabel).join(', ');
-      answer = `Yes, rapid movement was detected. ${runnerNames || 'An entity'} accelerated to a run between ${runners[0]?.formattedTimeRange || '00:08 – 00:13'}, triggering a rapid movement alert at [${runningEvents[0]?.formattedTime || '00:09'}].`;
+      const rangeText = runners[0]?.formattedTimeRange || runningActivities[0]?.formattedRange || 'observed frames';
+      const eventTime = runningEvents[0]?.formattedTime || (runningActivities[0] ? formatTimeSec(runningActivities[0].startSec) : rangeText);
+      answer = `Yes, rapid movement was detected. ${runnerNames || 'A tracked entity'} accelerated (${rangeText}), flagged at [${eventTime}].`;
     } else {
       answer = 'No entities were observed running in this footage. All detected subjects maintained normal walking or vehicular travel speeds.';
       groundingConfidence = 95;
@@ -838,7 +868,9 @@ export function queryFootageIntelligence(
         });
       });
 
-      answer = `Yes, an unattended item (${objects[0]?.displayLabel || 'Object 01'}) was identified at [${dropEvents[0]?.formattedTime || '00:16'}]. It remained stationary on the walkway after Person 01 departed, with a risk score of ${dropEvents[0]?.riskScore || 92}/100.`;
+      const evTime = dropEvents[0]?.formattedTime || (dropActs[0] ? formatTimeSec(dropActs[0].startSec) : (objects[0] ? formatTimeSec(objects[0].firstSeenSec) : 'unknown'));
+      const evScore = dropEvents[0]?.riskScore;
+      answer = `Yes, an item (${objects[0]?.displayLabel || dropEvents[0]?.entityLabel || 'Object'}) was observed at [${evTime}].${evScore !== undefined ? ` Risk score: ${evScore}/100.` : ''}`;
     } else {
       answer = 'No unattended luggage, dropped packages, or abandoned items were observed in this clip.';
     }
@@ -1044,6 +1076,19 @@ export function generateIncidentReport(data: FootageAnalysisResult): FootageInci
     reason: fe.reason,
   }));
 
+  const entityAvgConf =
+    entitiesInvolved.length > 0
+      ? Math.round(entitiesInvolved.reduce((sum, e) => sum + (e.confidence || 0), 0) / entitiesInvolved.length)
+      : 0;
+  const activityAvgConf =
+    data.activities.length > 0
+      ? Math.round(data.activities.reduce((sum, a) => sum + (a.confidence || 0), 0) / data.activities.length)
+      : entityAvgConf;
+  const overallConf =
+    entitiesInvolved.length > 0 || data.activities.length > 0
+      ? Math.round((entityAvgConf + activityAvgConf) / (entitiesInvolved.length > 0 && data.activities.length > 0 ? 2 : 1))
+      : 0;
+
   return {
     incidentId,
     generatedAt: Date.now(),
@@ -1061,9 +1106,9 @@ export function generateIncidentReport(data: FootageAnalysisResult): FootageInci
     anomalies,
     evidenceTimestamps,
     confidenceScores: {
-      overallConfidence: 91,
-      entityTrackingConfidence: 93,
-      activityConfidence: 89,
+      overallConfidence: overallConf,
+      entityTrackingConfidence: entityAvgConf,
+      activityConfidence: activityAvgConf,
     },
     finalAISummary: data.sceneSummary,
     traceableClaims,

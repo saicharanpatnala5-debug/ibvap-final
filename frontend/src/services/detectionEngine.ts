@@ -149,13 +149,41 @@ export function mapCocoClass(cocoClass: string): ObjectClass | null {
   if (c === 'handbag') return 'handbag';
 
   // Common surveillance CCTV top-down misclassifications by COCO models:
-  // Angled cars in driveways/parking lots frequently get classified as 'boat'
-  // (due to windshield and hood resembling boat bows)
   if (c === 'boat') return 'car';
   if (c === 'train') return 'truck';
   if (c === 'airplane') return 'car';
 
   return null;
+}
+
+// Preserve fine-grained Indian surveillance classes emitted by Python AI-Service (YOLO26)
+export function mapBackendOrYoloClass(rawClass: string): ObjectClass {
+  const c = String(rawClass || '').toLowerCase().trim();
+  if (
+    c === 'pedestrian' ||
+    c === 'person' ||
+    c === 'car' ||
+    c === 'truck' ||
+    c === 'bus' ||
+    c === 'motorcycle' ||
+    c === 'bicycle' ||
+    c === 'two-wheeler' ||
+    c === 'three-wheeler' ||
+    c === 'auto-rickshaw' ||
+    c === 'truck/bus' ||
+    c === 'van' ||
+    c === 'rider' ||
+    c === 'backpack' ||
+    c === 'handbag' ||
+    c === 'suitcase'
+  ) {
+    return c as ObjectClass;
+  }
+  if (c === 'two_wheeler') return 'two-wheeler';
+  if (c === 'three_wheeler') return 'three-wheeler';
+  if (c === 'auto_rickshaw') return 'auto-rickshaw';
+  if (c === 'truck_bus') return 'truck/bus';
+  return mapCocoClass(c) || 'moving_object';
 }
 
 /**
@@ -535,6 +563,25 @@ export interface LadderInferenceResult {
 let workerInstance: Worker | null = null;
 let workerReady = false;
 let workerFailed = false;
+let workerInitAttempted = false;
+
+async function ensureOnnxWorker(): Promise<void> {
+  if (workerInitAttempted || workerFailed || typeof window === 'undefined' || !window.Worker) return;
+  workerInitAttempted = true;
+  try {
+    const modelProbe = await fetch('/models/yolo26n.onnx', { method: 'HEAD', signal: AbortSignal.timeout(1500) });
+    const ct = String(modelProbe.headers.get('content-type') || '').toLowerCase();
+    if (!modelProbe.ok || ct.includes('text/html')) {
+      workerFailed = true;
+      workerReady = false;
+      return;
+    }
+    getWorker();
+  } catch {
+    workerFailed = true;
+    workerReady = false;
+  }
+}
 
 function getWorker(): Worker | null {
   if (workerFailed || typeof window === 'undefined' || !window.Worker) return null;
@@ -569,6 +616,7 @@ export async function performLadderSurveillanceInference(
   options?: {
     forceEngine?: DetectionEngineType;
     scoreThreshold?: number;
+    cameraId?: string;
   }
 ): Promise<LadderInferenceResult> {
   const startTime = performance.now();
@@ -594,15 +642,15 @@ export async function performLadderSurveillanceInference(
           const res = await fetch('/api/vision/detect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ frameBase64: b64 }),
-            signal: AbortSignal.timeout(2000),
+            body: JSON.stringify({ frameBase64: b64, cameraId: options?.cameraId }),
+            signal: AbortSignal.timeout(2500),
           });
 
           if (res.ok) {
             const data = await res.json();
             if (data.status === 'ok' && Array.isArray(data.detections)) {
               const mapped: RawDetection[] = data.detections.map((d: any) => ({
-                class: (mapCocoClass(d.class) || 'person') as ObjectClass,
+                class: mapBackendOrYoloClass(d.class),
                 confidence: d.confidence,
                 bbox: d.bbox,
                 appearance: d.appearance,
@@ -611,19 +659,21 @@ export async function performLadderSurveillanceInference(
                 detections: applyNmsDetections(mapped, 0.4),
                 weapons: Array.isArray(data.weapons) ? data.weapons : undefined,
                 engine: 'ai-service',
-                latencyMs: Math.round(performance.now() - startTime),
+                latencyMs: typeof data.latency_ms === 'number' ? Math.round(data.latency_ms) : Math.round(performance.now() - startTime),
               };
             }
           }
+          // Non-OK or fallback response from Gateway must trip circuit breaker cleanly
+          throw new Error(`AI-service /detect unavailable (${res.status})`);
         }
       }
     } catch {
-      if (Date.now() - lastAiServiceCheck > 10000) {
+      if (Date.now() - lastAiServiceCheck > 8000) {
         aiServiceHealthy = false;
         lastAiServiceCheck = Date.now();
         setTimeout(async () => {
           try {
-            const chk = await fetch('/api/vision/health', { signal: AbortSignal.timeout(1000) });
+            const chk = await fetch('/api/vision/health', { signal: AbortSignal.timeout(1200) });
             if (chk.ok) aiServiceHealthy = true;
           } catch {
             aiServiceHealthy = false;
@@ -633,7 +683,8 @@ export async function performLadderSurveillanceInference(
     }
   }
 
-  // Rung 2: browser YOLO worker (onnxruntime-web)
+  // Trigger async ONNX model check once; Rung 2 runs only when local model is genuinely loaded
+  void ensureOnnxWorker();
   if (workerReady && !workerFailed) {
     try {
       const worker = getWorker();
@@ -650,8 +701,8 @@ export async function performLadderSurveillanceInference(
                 if (e.data.success && Array.isArray(e.data.detections)) {
                   resolve(
                     e.data.detections.map((d: any) => ({
-                      class: (mapCocoClass(d.class) || 'person') as ObjectClass,
-                      confidence: d.confidence,
+                      class: mapBackendOrYoloClass(d.class),
+                      confidence: d.confidence ?? d.score ?? 0.5,
                       bbox: d.bbox,
                     }))
                   );
@@ -724,8 +775,16 @@ export function applyNmsDetections(
     }
   }
 
-  // Sort descending by confidence
-  const sorted = [...detections].sort((a, b) => b.confidence - a.confidence);
+  // Sort descending by confidence, filtering out giant scene envelope boxes (> 0.25 area) (Issue I-06)
+  const sorted = [...detections]
+    .filter(
+      (d) =>
+        d.bbox &&
+        d.bbox.width <= 0.55 &&
+        d.bbox.height <= 0.55 &&
+        d.bbox.width * d.bbox.height <= 0.25
+    )
+    .sort((a, b) => b.confidence - a.confidence);
   const selected: RawDetection[] = [];
 
   for (const candidate of sorted) {
@@ -1089,14 +1148,20 @@ export class LightweightMotionTracker {
             }
           }
 
-          // Filter out tiny single-block flickers
+          // Filter out tiny single-block flickers and giant scene envelope boxes (Issue I-06)
           if (blockCount >= 2) {
             const normX = Math.max(0, (minC * blockW) / this.width);
             const normY = Math.max(0, (minR * blockH) / this.height);
             const normW = Math.min(1 - normX, ((maxC - minC + 1) * blockW) / this.width);
             const normH = Math.min(1 - normY, ((maxR - minR + 1) * blockH) / this.height);
 
-            if (normW >= 0.035 && normH >= 0.045) {
+            if (
+              normW >= 0.035 &&
+              normH >= 0.045 &&
+              normW <= 0.50 &&
+              normH <= 0.50 &&
+              normW * normH <= 0.22
+            ) {
               regions.push({
                 bbox: { x: normX, y: normY, width: normW, height: normH },
                 area: normW * normH,
@@ -1127,6 +1192,15 @@ export class ObjectTracker {
    */
   public addProvisionalMotion(regions: MotionRegion[], timestamp: number): TrackedObject[] {
     for (const region of regions) {
+      // Reject giant scene envelope boxes (> 0.22 area or > 0.50 width/height) (Issue I-06)
+      if (
+        region.bbox.width > 0.50 ||
+        region.bbox.height > 0.50 ||
+        region.area > 0.22
+      ) {
+        continue;
+      }
+
       // Check if region already overlaps an existing active track (AI or provisional)
       let alreadyTracked = false;
       for (const track of this.trackedObjects) {
@@ -1181,12 +1255,21 @@ export class ObjectTracker {
     rawDetections: Array<RawDetection>,
     timestamp: number
   ): TrackedObject[] {
+    // Filter out giant scene envelope boxes from incoming detections (Issue I-06)
+    const validDets = rawDetections.filter(
+      (d) =>
+        d.bbox &&
+        d.bbox.width <= 0.55 &&
+        d.bbox.height <= 0.55 &&
+        d.bbox.width * d.bbox.height <= 0.25
+    );
+
     const matchedTrackIndices = new Set<number>();
     const matchedDetectionIndices = new Set<number>();
 
     // 1. Match AI detections to existing active tracks using IoU + Trajectory Prediction + Appearance Re-ID
-    for (let dIdx = 0; dIdx < rawDetections.length; dIdx++) {
-      const det = rawDetections[dIdx];
+    for (let dIdx = 0; dIdx < validDets.length; dIdx++) {
+      const det = validDets[dIdx];
       let bestTrackIdx = -1;
       let highestScore = 0;
 
@@ -1301,9 +1384,9 @@ export class ObjectTracker {
     }
 
     // 2. Re-Identification with Inactive Tracks (re-associates occluded or briefly exiting entities)
-    for (let dIdx = 0; dIdx < rawDetections.length; dIdx++) {
+    for (let dIdx = 0; dIdx < validDets.length; dIdx++) {
       if (matchedDetectionIndices.has(dIdx)) continue;
-      const det = rawDetections[dIdx];
+      const det = validDets[dIdx];
       const centB = getCentroid(det.bbox);
 
       let bestInactiveIdx = -1;
@@ -1353,9 +1436,9 @@ export class ObjectTracker {
     }
 
     // 3. Create new confirmed tracks ONLY for truly new, unmatched detections
-    for (let dIdx = 0; dIdx < rawDetections.length; dIdx++) {
+    for (let dIdx = 0; dIdx < validDets.length; dIdx++) {
       if (matchedDetectionIndices.has(dIdx)) continue;
-      const det = rawDetections[dIdx];
+      const det = validDets[dIdx];
       const centroid = getCentroid(det.bbox);
       const conf = Math.round(det.confidence * 100);
 

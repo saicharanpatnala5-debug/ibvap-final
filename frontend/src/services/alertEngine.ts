@@ -68,6 +68,7 @@ export class AlertEngine {
   private recentAlertsInWindow: { cameraId: string; time: number }[] = [];
   private personZoneDwellTracker: Map<string, number> = new Map(); // "trackId:zoneId" -> firstSeenTime
   private personZoneConfirmationCount: Map<string, number> = new Map();
+  private prevFootpoints: Map<string, { x: number; y: number }> = new Map();
   private defaultLoiterDwellSec: number = 30.0;
   private minConfirmationTicks: number = 1;
 
@@ -173,7 +174,7 @@ export class AlertEngine {
         const isPoly = zone.type === 'polygon';
         const isPerson = track.class === 'pedestrian' || track.class === 'person';
         const isInsidePolygon = isPoly && this.isPointInPolygon(track.bbox, zone.points);
-        const hasCrossedLine = zone.type === 'line' && this.hasCrossedTripwire(track, zone.points);
+        const hasCrossedLine = zone.type === 'line' && this.hasCrossedTripwire(camera.id, track, zone.points, zone.direction);
 
         // Confirmation logic: a person entering a restricted polygon requires multi-frame confirmation
         if (isPoly && isPerson && isInsidePolygon) {
@@ -281,6 +282,10 @@ export class AlertEngine {
           }
         }
       }
+      this.prevFootpoints.set(`${camera.id}:${track.id}`, {
+        x: track.bbox.x + track.bbox.width / 2.0,
+        y: track.bbox.y + track.bbox.height,
+      });
     }
 
     return generatedAlerts;
@@ -289,7 +294,9 @@ export class AlertEngine {
   private checkCooldown(key: string, currentTime: number, cooldownSec: number): boolean {
     const last = this.lastAlertTimes.get(key);
     if (last === undefined) return true;
-    return Math.abs(currentTime - last) >= cooldownSec;
+    // Allow immediate evaluation if video looped backwards or seeked before last timestamp
+    if (currentTime < last - 0.5) return true;
+    return currentTime - last >= cooldownSec;
   }
 
   private recordAlert(cameraId: string, key: string, currentTime: number) {
@@ -330,15 +337,60 @@ export class AlertEngine {
     return inside;
   }
 
-  private hasCrossedTripwire(track: TrackedObject, points: { x: number; y: number }[]): boolean {
+  private segmentsIntersect(
+    p1: { x: number; y: number },
+    p2: { x: number; y: number },
+    p3: { x: number; y: number },
+    p4: { x: number; y: number }
+  ): boolean {
+    if (Math.hypot(p2.x - p1.x, p2.y - p1.y) < 1e-6) return false;
+    const ccw = (a: { x: number; y: number }, b: { x: number; y: number }, c: { x: number; y: number }) =>
+      (c.y - a.y) * (b.x - a.x) > (b.y - a.y) * (c.x - a.x);
+    return ccw(p1, p3, p4) !== ccw(p2, p3, p4) && ccw(p1, p2, p3) !== ccw(p1, p2, p4);
+  }
+
+  private matchesTripwireDirection(
+    prevPt: { x: number; y: number },
+    currPt: { x: number; y: number },
+    direction?: string
+  ): boolean {
+    if (!direction || direction === 'any') return true;
+    const dx = currPt.x - prevPt.x;
+    const dy = currPt.y - prevPt.y;
+    if (direction === 'left_to_right') return dx > 0.005;
+    if (direction === 'right_to_left') return dx < -0.005;
+    if (direction === 'inbound') return dy > 0.005;
+    if (direction === 'outbound') return dy < -0.005;
+    return true;
+  }
+
+  private hasCrossedTripwire(
+    cameraId: string,
+    track: TrackedObject,
+    points: { x: number; y: number }[],
+    direction?: string
+  ): boolean {
     if (points.length < 2) return false;
-    const px = track.bbox.x + track.bbox.width / 2.0;
-    const py = track.bbox.y + track.bbox.height;
-    // Distance from footpoint to line segment
+    const currPt = {
+      x: track.bbox.x + track.bbox.width / 2.0,
+      y: track.bbox.y + track.bbox.height,
+    };
     const p1 = points[0];
     const p2 = points[1];
-    const dist = this.distToSegment({ x: px, y: py }, p1, p2);
-    return dist < 0.04;
+
+    let prevPt = this.prevFootpoints.get(`${cameraId}:${track.id}`);
+    if (!prevPt && track.trajectory && track.trajectory.length >= 2) {
+      for (let i = track.trajectory.length - 1; i >= 0; i--) {
+        const pt = track.trajectory[i];
+        if (Math.hypot(pt.x - currPt.x, pt.y - currPt.y) > 1e-4) {
+          prevPt = { x: pt.x, y: pt.y };
+          break;
+        }
+      }
+    }
+    if (!prevPt) return false;
+    if (!this.segmentsIntersect(prevPt, currPt, p1, p2)) return false;
+    return this.matchesTripwireDirection(prevPt, currPt, direction);
   }
 
   private distToSegment(p: { x: number; y: number }, v: { x: number; y: number }, w: { x: number; y: number }): number {
@@ -476,12 +528,20 @@ export class AlertEngine {
           inwardDetail = `Trajectory vector points inward toward zone centroid (${angleDeg}° angle to zone center)`;
         }
       }
+      this.prevFootpoints.set(`${camera.id}:${track.id}`, {
+        x: track.bbox.x + track.bbox.width / 2.0,
+        y: track.bbox.y + track.bbox.height,
+      });
     } else if (track.direction) {
       const d = track.direction.toLowerCase();
       if (d.includes('in') || d.includes('south') || d.includes('down') || d.includes('towards')) {
         isHeadingInward = true;
         inwardDetail = `Trajectory vector directed inward (${track.direction}) toward sector`;
       }
+      this.prevFootpoints.set(`${camera.id}:${track.id}`, {
+        x: track.bbox.x + track.bbox.width / 2.0,
+        y: track.bbox.y + track.bbox.height,
+      });
     }
 
     if (isHeadingInward && ruleType !== 'wrong_direction') {
@@ -532,15 +592,15 @@ export class AlertEngine {
       (canvasSnapshotUrl ? this.extractCropFromSnapshot(canvasSnapshotUrl, track.bbox) : undefined) ||
       this.extractEntityCrop(videoElement, track.bbox);
 
-    // Source timestamp: video source elapsed time in milliseconds
-    const sourceTimeMs = videoTime > 0 ? Math.round(videoTime * 1000) : Date.now();
+    // Wall-clock incident timestamp (keep videoTime separate for video seek without producing 1970 dates)
+    const wallNowMs = Date.now();
     const alertId = `alert-${camera.id}-${track.id}-${Math.round(videoTime * 10)}-${ruleType}`;
 
     const initialAudit: AlertAuditEntry = {
       id: `audit-${alertId}`,
       action: 'generated',
       actor: 'IBVAP VMS Engine',
-      timestamp: sourceTimeMs,
+      timestamp: wallNowMs,
       note: `Rule '${ruleType}' triggered with ${severity.toUpperCase()} severity (Score: ${riskScore}/100)`,
     };
 
@@ -548,7 +608,7 @@ export class AlertEngine {
       id: alertId,
       cameraId: camera.id,
       cameraName: camera.name,
-      timestamp: sourceTimeMs,
+      timestamp: wallNowMs,
       videoTime,
       title,
       severity,
@@ -576,5 +636,6 @@ export class AlertEngine {
     this.recentAlertsInWindow = [];
     this.personZoneDwellTracker.clear();
     this.personZoneConfirmationCount.clear();
+    this.prevFootpoints.clear();
   }
 }

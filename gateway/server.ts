@@ -1,6 +1,9 @@
 import express from 'express';
+import http from 'node:http';
+import net from 'node:net';
 import path from 'path';
 import fs from 'fs';
+import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -11,16 +14,43 @@ import dotenv from 'dotenv';
 import {
   LLMProviderType,
   LLMConfig,
+  ProviderStatusState,
+  DiscoveredGeminiModel,
+  GEMINI_DISCOVERY_TIMEOUT_MS,
+  GEMINI_PROBE_TIMEOUT_MS,
+  GEMINI_TOTAL_VERIFY_TIMEOUT_MS,
   modelSupportsVision,
   cleanKey,
   probeProvider,
+  discoverGeminiModels,
+  createGeminiClient,
+  classifyGeminiError,
+  redactSecrets,
+  isRetiredOrSpecializedGeminiModel,
   executeUnifiedChat,
   executeUnifiedStreamChat,
   DEFAULT_MODELS,
   DEFAULT_BASE_URLS,
+  ChatHistoryMessage,
   ChatImageInput,
   UnifiedChatOptions,
 } from './llmProvider.js';
+import {
+  parseRequestedTimestamp,
+  isFollowUpCorrection,
+  classifyCopilotQuery,
+  findNearestTimelineFrame,
+  buildClipTimelineDigest,
+  verifyCopilotTrackReferences,
+} from './copilotGrounding.js';
+export {
+  parseRequestedTimestamp,
+  isFollowUpCorrection,
+  classifyCopilotQuery,
+  findNearestTimelineFrame,
+  buildClipTimelineDigest,
+  verifyCopilotTrackReferences,
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,10 +69,15 @@ export let inMemoryApiKey: string | null = null;
 
 // Multi-provider configuration state
 export let activeProvider: LLMProviderType = 'gemini';
-export let activeLLMModel: string = 'gemini-2.5-flash';
+export let activeLLMModel: string = 'gemini-3.8-flash';
 export let activeBaseUrl: string | undefined = undefined;
 export let llmReachable = false;
 export let llmLastErrorCode: string | null = null;
+export let llmLastErrorMessage: string | null = null;
+export let providerStatus: ProviderStatusState = 'NOT_CONFIGURED';
+export let discoveredGeminiModels: DiscoveredGeminiModel[] = [];
+export let lastVerifiedAt: number | null = null;
+export let lastInferenceLatencyMs: number | null = null;
 export let inMemoryLLMConfig: {
   provider?: LLMProviderType;
   apiKey?: string;
@@ -51,11 +86,13 @@ export let inMemoryLLMConfig: {
 } | null = null;
 
 export function getEffectiveGeminiKey(): string | null {
-  if (inMemoryApiKey && inMemoryApiKey.length > 5) {
-    return inMemoryApiKey;
+  const mem = cleanKey(inMemoryApiKey);
+  if (mem) return mem;
+  if (inMemoryLLMConfig?.provider === 'gemini' || !inMemoryLLMConfig?.provider) {
+    const cfgKey = cleanKey(inMemoryLLMConfig?.apiKey);
+    if (cfgKey) return cfgKey;
   }
-  const envKey = process.env.GEMINI_API_KEY?.trim().replace(/^["']|["']$/g, '');
-  return (envKey && envKey.length > 5) ? envKey : null;
+  return cleanKey(process.env.GEMINI_API_KEY);
 }
 
 export function getEffectiveLLMConfig(): LLMConfig | null {
@@ -97,10 +134,20 @@ export function getEffectiveLLMConfig(): LLMConfig | null {
 
   if (!apiKey) return null;
 
-  const model =
+  const rawConfiguredModel =
     cleanKey(process.env.LLM_MODEL) ||
-    (provider === 'gemini' ? cleanKey(process.env.GEMINI_MODEL) : null) ||
-    DEFAULT_MODELS[provider];
+    (provider === 'gemini' ? cleanKey(process.env.GEMINI_MODEL) : null);
+  const discoveredFallbackModel =
+    provider === 'gemini' &&
+    geminiReachable &&
+    activeGeminiModel &&
+    !isRetiredOrSpecializedGeminiModel(activeGeminiModel)
+      ? activeGeminiModel
+      : null;
+  const model =
+    rawConfiguredModel && (provider !== 'gemini' || !isRetiredOrSpecializedGeminiModel(rawConfiguredModel))
+      ? rawConfiguredModel
+      : discoveredFallbackModel || DEFAULT_MODELS[provider];
 
   const baseUrl = cleanKey(process.env.LLM_BASE_URL) || DEFAULT_BASE_URLS[provider];
 
@@ -115,8 +162,8 @@ export function getEffectiveLLMConfig(): LLMConfig | null {
 
 export function getFailoverChain(): LLMConfig[] {
   const primary = getEffectiveLLMConfig();
-  const list: LLMConfig[] = [];
-  if (primary) list.push(primary);
+  if (!primary) return [];
+  const list: LLMConfig[] = [primary];
 
   if (process.env.LLM_FAILOVER !== 'false') {
     // Backup 1: Gemini if not primary and key exists
@@ -149,11 +196,15 @@ export function getFailoverChain(): LLMConfig[] {
       const baseUrl = cleanKey(process.env.ANTHROPIC_BASE_URL) || cleanKey(process.env.OPENROUTER_BASE_URL) || DEFAULT_BASE_URLS.anthropic;
       if (anthropicKey.startsWith('sk-or-v1') || baseUrl.includes('openrouter.ai')) {
         const orBaseUrl = baseUrl.includes('/v1') ? baseUrl : `${baseUrl.replace(/\/+$/, '')}/v1`;
+        let model = cleanKey(process.env.ANTHROPIC_MODEL) || 'anthropic/claude-haiku-4.5';
+        if (model.includes('claude-3-haiku')) {
+          model = 'anthropic/claude-haiku-4.5';
+        }
         list.push({
           provider: 'openai_compatible',
           apiKey: anthropicKey,
           baseUrl: orBaseUrl,
-          model: cleanKey(process.env.ANTHROPIC_MODEL) || 'anthropic/claude-haiku-4.5',
+          model,
           supportsVision: true,
         });
       } else {
@@ -273,12 +324,15 @@ export function loadEnvironmentVariables(): boolean {
 
 loadEnvironmentVariables();
 
-const app = express();
+export const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const GEMINI_TIMEOUT_MS = 20000;
 const CORE_SERVICE_URL = process.env.CORE_SERVICE_URL || 'http://localhost:8080';
+const getCoreServiceUrl = (): string => process.env.CORE_SERVICE_URL || CORE_SERVICE_URL;
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL || 'http://localhost:8000';
+const getAiServiceUrl = (): string => process.env.AI_SERVICE_URL || AI_SERVICE_URL;
 const AWIROS_SERVICE_URL = process.env.AWIROS_SERVICE_URL || 'http://127.0.0.1:8001';
+const getAwirosServiceUrl = (): string => process.env.AWIROS_SERVICE_URL || AWIROS_SERVICE_URL;
 
 // Basic security headers via helmet
 app.use(
@@ -326,10 +380,14 @@ for (const sDir of candidateSampleDirs) {
   }
 }
 
-// Rate limiting for AI endpoints: max 30 requests per minute per IP
+// Rate limiting for AI endpoints: max 300 requests per minute per IP (relaxed on localhost for test suites)
 const aiRateLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 30,
+  max: 300,
+  skip: (req) => {
+    const ip = req.ip || req.socket.remoteAddress || '';
+    return ip.includes('127.0.0.1') || ip === '::1' || ip.includes('::ffff:127.0.0.1');
+  },
   standardHeaders: true,
   legacyHeaders: false,
   message: {
@@ -339,104 +397,95 @@ const aiRateLimiter = rateLimit({
   },
 });
 
-// Gemini model preferences in priority order (official stable & flash models)
+// Gemini model preferences in priority order (current low-latency & stable models)
 export const PREFERRED_GEMINI_MODELS = [
   'gemini-3.8-flash',
-  'gemini-3.5-flash',
+  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.0-flash',
+  'gemini-3.5-flash',
+  'gemini-3.1-flash-lite',
 ];
 
-export let activeGeminiModel: string = process.env.GEMINI_MODEL?.trim() || PREFERRED_GEMINI_MODELS[0];
+const initialEnvGeminiModel = cleanKey(process.env.GEMINI_MODEL);
+export let activeGeminiModel: string =
+  initialEnvGeminiModel && !isRetiredOrSpecializedGeminiModel(initialEnvGeminiModel)
+    ? initialEnvGeminiModel
+    : PREFERRED_GEMINI_MODELS[0];
 export let geminiReachable = false;
 export let geminiLastErrorCode: string | null = null;
 let geminiClient: GoogleGenAI | null = null;
 
-export async function verifyAndSelectGeminiModel(overrideKey?: string): Promise<void> {
-  const apiKey = (overrideKey || getEffectiveGeminiKey())?.trim().replace(/^["']|["']$/g, '');
+export async function verifyAndSelectGeminiModel(
+  overrideKey?: string,
+  preferredModel?: string,
+  overrideBaseUrl?: string
+): Promise<void> {
+  const apiKey = cleanKey(overrideKey) || getEffectiveGeminiKey();
   if (!apiKey) {
     geminiReachable = false;
+    llmReachable = false;
     geminiLastErrorCode = 'NO_API_KEY';
+    llmLastErrorCode = 'NO_API_KEY';
+    llmLastErrorMessage = null;
+    providerStatus = 'NOT_CONFIGURED';
+    discoveredGeminiModels = [];
     geminiClient = null;
     console.log('[IBVAP Gateway] No GEMINI_API_KEY configured. AI Copilot operates in grounded heuristic fallback mode.');
     return;
   }
 
+  providerStatus = 'CONFIGURING';
+  const baseUrlToUse = overrideBaseUrl?.trim() || cleanKey(process.env.LLM_BASE_URL) || activeBaseUrl;
+  const envRequestedModel = preferredModel?.trim() || cleanKey(process.env.GEMINI_MODEL) || undefined;
+  const requestedModel =
+    envRequestedModel && !isRetiredOrSpecializedGeminiModel(envRequestedModel) ? envRequestedModel : undefined;
+
   try {
-    const client = new GoogleGenAI({ apiKey });
-    geminiClient = client;
-    (geminiClient as any)._apiKey = apiKey;
+    const probe = await probeProvider('gemini', apiKey, requestedModel, baseUrlToUse);
+    discoveredGeminiModels = probe.availableModels || [];
 
-    // Build ordered candidates: explicit env config first if set, then preferred list
-    const candidateList: string[] = [];
-    if (process.env.GEMINI_MODEL?.trim()) {
-      candidateList.push(process.env.GEMINI_MODEL.trim());
-    }
-    for (const m of PREFERRED_GEMINI_MODELS) {
-      if (!candidateList.includes(m)) {
-        candidateList.push(m);
-      }
-    }
-
-    let availableModelNames: Set<string> | null = null;
-    try {
-      const response = await client.models.list();
-      const names: string[] = [];
-      for await (const m of response as any) {
-        if (m.name) {
-          names.push(m.name.replace(/^models\//, ''));
-        }
-      }
-      if (names.length > 0) {
-        availableModelNames = new Set(names);
-      }
-    } catch (listErr: any) {
-      console.warn('[IBVAP Gateway] models.list query failed; falling back to 1-token model probe:', listErr?.message || listErr);
-    }
-
-    let chosen: string | null = null;
-    if (availableModelNames && availableModelNames.size > 0) {
-      for (const cand of candidateList) {
-        if (availableModelNames.has(cand)) {
-          chosen = cand;
-          break;
-        }
-      }
-    }
-
-    // 1-token test call fallback if models.list did not resolve a match
-    if (!chosen) {
-      for (const cand of candidateList) {
-        try {
-          const testCall = await client.models.generateContent({
-            model: cand,
-            contents: 'ping',
-            config: { maxOutputTokens: 1 },
-          });
-          if (testCall) {
-            chosen = cand;
-            break;
-          }
-        } catch (probeErr: any) {
-          geminiLastErrorCode = probeErr?.status || probeErr?.code || probeErr?.message || 'PROBE_FAILED';
-        }
-      }
-    }
-
-    if (chosen) {
-      activeGeminiModel = chosen;
+    if (probe.success) {
+      geminiClient = createGeminiClient(apiKey, baseUrlToUse);
+      (geminiClient as any)._apiKey = apiKey;
+      activeGeminiModel = probe.model;
+      activeLLMModel = probe.model;
       geminiReachable = true;
+      llmReachable = true;
       geminiLastErrorCode = null;
-      console.log(`[IBVAP Gateway] ✓ Gemini connection verified. Active model: ${activeGeminiModel}`);
+      llmLastErrorCode = null;
+      llmLastErrorMessage = null;
+      providerStatus = 'CONNECTED';
+      lastVerifiedAt = Date.now();
+      lastInferenceLatencyMs = probe.latencyMs ?? null;
+      console.log(
+        `[IBVAP Gateway] Gemini connection verified via 1-token inference. Active model: ${activeGeminiModel} (${probe.latencyMs ?? '?'}ms)`
+      );
     } else {
+      geminiClient = null;
       geminiReachable = false;
-      if (!geminiLastErrorCode) geminiLastErrorCode = 'NO_COMPATIBLE_MODEL';
-      console.warn(`[IBVAP Gateway] ⚠️ Gemini API unreachable or model unavailable (${geminiLastErrorCode}). Operating in offline fallback mode.`);
+      llmReachable = false;
+      const mappedStatus: ProviderStatusState =
+        probe.status && probe.status !== 'CONNECTED' && probe.status !== 'CONFIGURING' && probe.status !== 'NOT_CONFIGURED'
+          ? probe.status
+          : 'INFERENCE_FAILED';
+      providerStatus = mappedStatus;
+      geminiLastErrorCode = probe.errorCode || mappedStatus;
+      llmLastErrorCode = geminiLastErrorCode;
+      llmLastErrorMessage = redactSecrets(probe.error || 'Gemini verification failed.');
+      console.warn(
+        `[IBVAP Gateway] Gemini verification failed [${providerStatus}]: ${llmLastErrorMessage}. Operating in offline fallback mode.`
+      );
     }
   } catch (err: any) {
+    const classified = classifyGeminiError(err);
+    geminiClient = null;
     geminiReachable = false;
-    geminiLastErrorCode = err?.status || err?.code || err?.message || 'INIT_ERROR';
-    console.warn(`[IBVAP Gateway] ⚠️ Gemini initialization error (${geminiLastErrorCode}). Operating in offline fallback mode.`);
+    llmReachable = false;
+    providerStatus = classified.status;
+    geminiLastErrorCode = classified.code;
+    llmLastErrorCode = classified.code;
+    llmLastErrorMessage = classified.message;
+    console.warn(`[IBVAP Gateway] Gemini initialization error [${providerStatus}]: ${classified.message}`);
   }
 }
 
@@ -447,6 +496,9 @@ export async function verifyAndSelectLLM(): Promise<void> {
     geminiReachable = false;
     llmLastErrorCode = 'NO_API_KEY';
     geminiLastErrorCode = 'NO_API_KEY';
+    llmLastErrorMessage = null;
+    providerStatus = 'NOT_CONFIGURED';
+    discoveredGeminiModels = [];
     console.log('[IBVAP Gateway] No LLM API key configured. AI Copilot operates in grounded heuristic fallback mode.');
     return;
   }
@@ -456,54 +508,46 @@ export async function verifyAndSelectLLM(): Promise<void> {
   activeBaseUrl = config.baseUrl;
 
   if (config.provider === 'gemini') {
-    await verifyAndSelectGeminiModel(config.apiKey);
+    await verifyAndSelectGeminiModel(config.apiKey, config.model, config.baseUrl);
     llmReachable = geminiReachable;
     llmLastErrorCode = geminiLastErrorCode;
     activeLLMModel = activeGeminiModel;
   } else {
+    providerStatus = 'CONFIGURING';
     console.log(`[IBVAP Gateway] Verifying ${config.provider} connection (model=${config.model})...`);
     const probe = await probeProvider(config.provider, config.apiKey, config.model, config.baseUrl);
     if (probe.success) {
       llmReachable = true;
       llmLastErrorCode = null;
+      llmLastErrorMessage = null;
+      providerStatus = 'CONNECTED';
       activeLLMModel = probe.model;
-      console.log(`[IBVAP Gateway] ✓ ${config.provider} connection verified. Active model: ${activeLLMModel}`);
+      lastVerifiedAt = Date.now();
+      lastInferenceLatencyMs = probe.latencyMs ?? null;
+      console.log(`[IBVAP Gateway] ${config.provider} connection verified. Active model: ${activeLLMModel}`);
     } else {
       llmReachable = false;
-      llmLastErrorCode = probe.error || 'PROBE_FAILED';
-      console.warn(`[IBVAP Gateway] ⚠️ ${config.provider} probe failed (${llmLastErrorCode}). Operating in offline fallback mode.`);
+      providerStatus = probe.status || 'INFERENCE_FAILED';
+      llmLastErrorCode = probe.errorCode || 'PROBE_FAILED';
+      llmLastErrorMessage = redactSecrets(probe.error || 'Probe failed.');
+      console.warn(`[IBVAP Gateway] ${config.provider} probe failed (${llmLastErrorMessage}). Operating in offline fallback mode.`);
     }
   }
 }
 
-// Access control: shared token for external calls, same-origin verification for local web UI
-const aiAccessControl: express.RequestHandler = (req, res, next) => {
+// Loopback helper: trusts only real TCP socket peer IP, never spoofable Host header
+export function isLoopbackRemoteAddress(remoteAddr?: string | null): boolean {
+  const ip = (remoteAddr || '').trim();
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+// Access control: shared token for external calls, strict same-origin / loopback verification for local web UI
+export const aiAccessControl: express.RequestHandler = (req, res, next) => {
   const origin = req.headers.origin;
   const host = req.headers.host;
-  const isSameOrigin = (origin && host) ? (new URL(origin).host === host) : (!origin);
-
-  // Allow same-origin web UI calls without external token
-  if (isSameOrigin) {
-    return next();
-  }
-
-  const configuredToken = process.env.API_ACCESS_TOKEN?.trim();
-  if (configuredToken) {
-    const authHeader = req.headers.authorization;
-    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-    const apiKeyHeader = req.headers['x-api-key'] as string | undefined;
-
-    if (bearerToken !== configuredToken && apiKeyHeader !== configuredToken) {
-      return res.status(401).json({
-        error: 'Unauthorized: invalid or missing API access token.',
-        source: 'fallback',
-        reason: 'unauthorized',
-      });
-    }
-    return next();
-  }
-
   const secFetchSite = req.headers['sec-fetch-site'];
+  const isLoopback = isLoopbackRemoteAddress(req.socket?.remoteAddress || req.ip);
+
   if (secFetchSite === 'cross-site') {
     return res.status(403).json({
       error: 'Forbidden: cross-site requests are not permitted.',
@@ -512,14 +556,66 @@ const aiAccessControl: express.RequestHandler = (req, res, next) => {
     });
   }
 
-  next();
+  let parsedOriginHost: string | null = null;
+  if (origin) {
+    try {
+      parsedOriginHost = new URL(origin).host;
+    } catch {
+      return res.status(403).json({
+        error: 'Forbidden: malformed Origin header.',
+        source: 'fallback',
+        reason: 'malformed origin',
+      });
+    }
+  }
+
+  const configuredToken = process.env.API_ACCESS_TOKEN?.trim();
+  const authHeader = req.headers.authorization;
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const apiKeyHeader = (req.headers['x-api-key'] as string | undefined)?.trim();
+
+  if (configuredToken) {
+    if (bearerToken === configuredToken || apiKeyHeader === configuredToken) {
+      return next();
+    }
+    if (isLoopback && parsedOriginHost && host && parsedOriginHost === host) {
+      return next();
+    }
+    return res.status(401).json({
+      error: 'Unauthorized: invalid or missing API access token.',
+      source: 'fallback',
+      reason: 'unauthorized',
+    });
+  }
+
+  if (parsedOriginHost && host && parsedOriginHost !== host) {
+    return res.status(403).json({
+      error: 'Forbidden: cross-origin request rejected.',
+      source: 'fallback',
+      reason: 'forbidden cross-origin',
+    });
+  }
+
+  if (isLoopback) {
+    return next();
+  }
+
+  if (parsedOriginHost && host && parsedOriginHost === host) {
+    return next();
+  }
+
+  return res.status(403).json({
+    error: 'Forbidden: external AI access requires API_ACCESS_TOKEN configuration.',
+    source: 'fallback',
+    reason: 'forbidden',
+  });
 };
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = getEffectiveGeminiKey();
   if (!apiKey) return null;
   if (!geminiClient || (geminiClient as any)._apiKey !== apiKey) {
-    geminiClient = new GoogleGenAI({ apiKey });
+    geminiClient = createGeminiClient(apiKey, activeBaseUrl);
     (geminiClient as any)._apiKey = apiKey;
   }
   return geminiClient;
@@ -546,9 +642,31 @@ export const chatRequestSchema = z
       .default([]),
     cameraName: z.string().max(100).optional(),
     cameraId: z.string().max(100).optional(),
+    analysisId: z.string().max(100).optional(),
+    clipHash: z.string().max(128).optional(),
     currentTime: z.number().optional(),
+    requestedTimestampSec: z.number().nullable().optional(),
+    queryIntent: z.string().max(40).optional(),
+    sampledFrames: z
+      .array(
+        z.object({
+          timestampSec: z.number(),
+          frameBase64: z
+            .string()
+            .max(5 * 1024 * 1024)
+            .refine(
+              (val) => !val || dataUrlRegex.test(val),
+              'sampledFrame frameBase64 must be a valid JPEG, PNG, or WebP base64 data URL'
+            ),
+        })
+      )
+      .max(4)
+      .optional(),
     context: z
       .object({
+        cameraId: z.string().max(100).optional(),
+        analysisId: z.string().max(100).optional(),
+        clipHash: z.string().max(128).optional(),
         cameras: z.array(z.any()).default([]),
         alerts: z.array(z.any()).default([]),
         entities: z.array(z.any()).default([]),
@@ -647,7 +765,7 @@ export function countEntities(entities: any[]): {
     const cls = (ent?.class || '').toLowerCase();
     if (cls === 'person' || cls === 'pedestrian' || cls === 'rider') {
       pedestrians++;
-    } else if (cls === 'car') {
+    } else if (cls === 'car' || cls === 'van' || cls === 'suv' || cls === 'vehicle') {
       cars++;
     } else if (cls === 'auto-rickshaw' || cls === 'three-wheeler') {
       autoRickshaws++;
@@ -669,98 +787,494 @@ export function countEntities(entities: any[]): {
   };
 }
 
+export class AnalysisContextError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+    this.name = 'AnalysisContextError';
+  }
+}
+
+export interface AuthoritativeAnalysis {
+  analysisId: string;
+  cameraId: string;
+  cameraName?: string;
+  clipHash: string;
+  clipName?: string;
+  status: 'COMPLETED';
+  totalVehicles: number;
+  totalPedestrians: number;
+  totalTracks: number;
+  cars: number;
+  twoWheelers: number;
+  autoRickshaws: number;
+  trucksBuses: number;
+  movingVehicles: number;
+  stationaryVehicles: number;
+  confirmedPlates: Array<{ plate: string; vehicle: string; confidence: number; trackId?: number | string }>;
+  reviewPlates: Array<{ plate: string; status: string; confidence: number; trackId?: number | string }>;
+  unreadableCount: number;
+  totalFrames: number;
+  durationSec: number;
+  totalFrameDetections: number;
+  frames: any[];
+}
+
+export const MISSING_ANALYSIS_MESSAGE =
+  'Completed analysis data is not available for this video yet. Please finish video analysis before requesting a scene summary.';
+
+function normalizePlateText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+}
+
+function isPlaceholderOrGarbledPlate(cleanPlate: string): boolean {
+  if (!cleanPlate || cleanPlate.length < 4) return true;
+  if (new Set(cleanPlate.split('')).size <= 2) return true;
+  const digitCount = (cleanPlate.match(/\d/g) || []).length;
+  if (digitCount < 2) return true;
+  if (/(UNR[EA]|NREA|READABL)/.test(cleanPlate)) return true;
+  return false;
+}
+
+function hasCompleteStatutoryPlateFormat(cleanPlate: string): boolean {
+  return (
+    /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4}$/.test(cleanPlate) ||
+    /^\d{2}BH\d{4}[A-Z]{1,2}$/.test(cleanPlate)
+  );
+}
+
+export function getAuthoritativeAnalysis(context?: any): AuthoritativeAnalysis | null {
+  const run = context?.analysisRun;
+  if (!run || String(run.status || '').toUpperCase() !== 'COMPLETED') {
+    return null;
+  }
+
+  const breakdown = run.classBreakdown || {};
+  const cars = Number(breakdown.car ?? 0) || 0;
+  const twoWheelers = Number(breakdown.two_wheeler ?? breakdown.twoWheelers ?? 0) || 0;
+  const autoRickshaws = Number(breakdown.auto_rickshaw ?? breakdown.autoRickshaws ?? 0) || 0;
+  const trucksBuses = Number(breakdown.truck_bus ?? breakdown.trucksBuses ?? 0) || 0;
+  const totalVehicles = Number(run.totalVehicles ?? cars + twoWheelers + autoRickshaws + trucksBuses) || 0;
+  const totalPedestrians = Number(run.totalPedestrians ?? breakdown.pedestrian ?? 0) || 0;
+  const totalTracks = Number(breakdown.totalTracks ?? totalVehicles + totalPedestrians) || (totalVehicles + totalPedestrians);
+  const movingVehicles = Number(run.movingCount ?? 0) || 0;
+  const stationaryVehicles = Number(run.stationaryCount ?? Math.max(0, totalVehicles - movingVehicles)) || 0;
+
+  const confirmedPlates: Array<{ plate: string; vehicle: string; confidence: number; trackId?: number | string }> = [];
+  const reviewPlates: Array<{ plate: string; status: string; confidence: number; trackId?: number | string }> = [];
+  const seenPlates = new Set<string>();
+
+  const candidateLists = [
+    ...(Array.isArray(run.plateObservations) ? run.plateObservations : []),
+    ...(Array.isArray(context?.plates) ? context.plates : []),
+  ];
+
+  for (const item of candidateLists) {
+    const clean = normalizePlateText(item?.plate || item?.plateNumber || item?.normalizedPlate || item?.plateText);
+    if (!clean || clean.length < 6 || isPlaceholderOrGarbledPlate(clean)) {
+      continue;
+    }
+    const recState = String(item?.recognitionState || '').toUpperCase();
+    if (recState === 'UNREADABLE') {
+      continue;
+    }
+    const isCompleteFormat = hasCompleteStatutoryPlateFormat(clean);
+    const hasTrailingDigits = /\d+$/.test(clean);
+    // Exclude prefix-only fragments lacking trailing digits (e.g. KA01MV) from Copilot plate lists
+    if (!isCompleteFormat && !hasTrailingDigits) {
+      continue;
+    }
+    if (seenPlates.has(clean)) continue;
+    seenPlates.add(clean);
+
+    let conf = typeof item?.confidence === 'number' ? item.confidence : 0;
+    if (conf > 0 && conf <= 1.0) conf = Math.round(conf * 1000) / 10;
+    else conf = Math.round(conf * 10) / 10;
+
+    const statusStr = String(item?.validationStatus || item?.status || '');
+    const isConfirmed =
+      isCompleteFormat &&
+      conf >= 80 &&
+      recState !== 'NEEDS_REVIEW' &&
+      !Boolean(item?.isIncompleteCandidate) &&
+      (Boolean(item?.isValidFormat) ||
+        recState === 'CONFIRMED' ||
+        recState === 'TENTATIVE' ||
+        statusStr === 'Valid format' ||
+        statusStr === 'VERIFIED' ||
+        statusStr === 'VALID_FORMAT');
+
+    const vehDesc = [item?.vehicleColor, item?.objectClass || item?.vehicleType]
+      .filter(Boolean)
+      .join(' ')
+      .trim() || 'vehicle';
+
+    if (isConfirmed) {
+      confirmedPlates.push({
+        plate: clean,
+        vehicle: vehDesc,
+        confidence: conf,
+        trackId: item?.trackId,
+      });
+    } else if (conf >= 40) {
+      reviewPlates.push({
+        plate: clean,
+        status: statusStr && statusStr !== 'Valid format' ? statusStr : 'Candidate needs review',
+        confidence: conf,
+        trackId: item?.trackId,
+      });
+    }
+  }
+
+  const frames = Array.isArray(context?.frames) && context.frames.length > 0
+    ? context.frames
+    : (Array.isArray(run.frames) ? run.frames : []);
+
+  const totalFrames = Number(run.timingMetrics?.totalFrames ?? frames.length) || 0;
+  const durationSec = Number(run.timingMetrics?.durationSec ?? 0) || 0;
+  const totalFrameDetections = frames.reduce(
+    (sum: number, f: any) => sum + (Array.isArray(f?.objects) ? f.objects.length : 0),
+    0
+  );
+
+  return {
+    analysisId: String(run.analysisId || ''),
+    cameraId: String(run.cameraId || ''),
+    cameraName: run.cameraName ? String(run.cameraName) : undefined,
+    clipHash: String(run.clipHash || ''),
+    clipName: run.clipName ? String(run.clipName) : undefined,
+    status: 'COMPLETED',
+    totalVehicles,
+    totalPedestrians,
+    totalTracks,
+    cars,
+    twoWheelers,
+    autoRickshaws,
+    trucksBuses,
+    movingVehicles,
+    stationaryVehicles,
+    confirmedPlates,
+    reviewPlates,
+    unreadableCount: Math.max(0, totalVehicles - confirmedPlates.length - reviewPlates.length),
+    totalFrames,
+    durationSec,
+    totalFrameDetections,
+    frames,
+  };
+}
+
+function pluralize(count: number, singular: string, plural: string): string {
+  return count === 1 ? singular : plural;
+}
+
+function formatClassBreakdownList(auth: AuthoritativeAnalysis): string {
+  const parts: string[] = [];
+  if (auth.cars > 0) parts.push(`${auth.cars} ${pluralize(auth.cars, 'car', 'cars')}`);
+  if (auth.twoWheelers > 0) parts.push(`${auth.twoWheelers} ${pluralize(auth.twoWheelers, 'two-wheeler', 'two-wheelers')}`);
+  if (auth.autoRickshaws > 0) parts.push(`${auth.autoRickshaws} ${pluralize(auth.autoRickshaws, 'auto-rickshaw', 'auto-rickshaws')}`);
+  if (auth.trucksBuses > 0) parts.push(`${auth.trucksBuses} ${pluralize(auth.trucksBuses, 'truck/bus', 'trucks/buses')}`);
+  return parts.length > 0 ? parts.join(', ') : '0 classified vehicles';
+}
+
 export function computeOfflineTrackerFallback(context: any, message?: string, cameraName?: string): string {
   const p = (message || '').trim();
+  const safeCam = sanitizeTelemetryString(
+    cameraName || context?.analysisRun?.cameraName || context?.cameras?.[0]?.name || 'Primary Surveillance Feed',
+    60
+  );
+  const prefix = `[OFFLINE MODE — ONLINE PATH NOT VERIFIED]\n\n`;
 
-  // If the query asks about specific telemetry aspects (plates, alerts, zones, recommendations, weapons, timestamps):
-  if (
-    p &&
-    (/\b(plates?|anpr|license|registration|vahan|rto|review|unreadable)\b/i.test(p) ||
-     /\bwhy\b/i.test(p) ||
-     (/\b(reason|cause|triggered|fired)\b/i.test(p) && /\b(alert|incident|breach|loiter|alarm)\b/i.test(p)) ||
-     /\b(zones?|perimeter|shoulder|boundary|geofence|fences?)\b/i.test(p) ||
-     /\b(recommend|action|dispatch|escalat|mitigat|suggest)\b/i.test(p) ||
-     /\b(weapons?|firearms?|guns?|knives?|threats?)\b/i.test(p) ||
-     /\b(?:at\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?|time\s+(\d+(?:\.\d+)?)|timestamp\s+(\d+(?:\.\d+)?))\b/i.test(p))
-  ) {
-    const grounded = generateGroundedFallbackResponse(p, context, cameraName);
-    return `Offline mode: tracker data only. To enable visual understanding, set your Gemini API key.\n\n${grounded}`;
+  const auth = getAuthoritativeAnalysis(context);
+  if (!auth) {
+    if (context?.analysisStatus === 'CORE_SERVICE_UNAVAILABLE') {
+      return `${prefix}Authoritative analysis data is currently unavailable because Core Service could not be reached. Verify PostgreSQL and Core Service before querying scene telemetry.`;
+    }
+    return `${prefix}${MISSING_ANALYSIS_MESSAGE}`;
   }
 
   const vis = Array.isArray(context?.entities) ? context.entities : [];
-  const clip = Array.isArray(context?.clipTotalEntities) && context.clipTotalEntities.length > 0
-    ? context.clipTotalEntities
-    : vis;
-
   const visCounts = countEntities(vis);
-  const clipCounts = countEntities(clip);
-  const time = typeof context?.videoTime === 'number' ? `At ${context.videoTime.toFixed(1)}s: ` : '';
+  const videoTimeNum = typeof context?.videoTime === 'number' ? context.videoTime : 0;
+  const timeStr = `${videoTimeNum.toFixed(1)}s`;
+  const alerts = Array.isArray(context?.alerts) ? context.alerts : [];
+  const zones = Array.isArray(context?.zones) ? context.zones : [];
+  const weapons = Array.isArray(context?.weapons) ? context.weapons : [];
 
-  const visDetails: string[] = [];
-  if (visCounts.cars > 0) visDetails.push(`${visCounts.cars} car${visCounts.cars > 1 ? 's' : ''}`);
-  if (visCounts.autoRickshaws > 0) visDetails.push(`${visCounts.autoRickshaws} auto-rickshaw${visCounts.autoRickshaws > 1 ? 's' : ''}`);
-  if (visCounts.twoWheelers > 0) visDetails.push(`${visCounts.twoWheelers} two-wheeler${visCounts.twoWheelers > 1 ? 's' : ''}`);
-  if (visCounts.trucksBuses > 0) visDetails.push(`${visCounts.trucksBuses} truck/bus${visCounts.trucksBuses > 1 ? 'es' : ''}`);
-  const visVehStr = visDetails.length > 0 ? `${visDetails.join(', ')} (${visCounts.vehicles} vehicles)` : `${visCounts.vehicles} vehicles`;
+  // 1. Weapons / Threats
+  if (/\b(weapons?|firearms?|guns?|rifles?|pistols?|knives?|knife|blades?|threats?)\b/i.test(p)) {
+    if (weapons.length > 0) {
+      const items = weapons
+        .slice(0, 5)
+        .map((w: any) => `- Track/Candidate \`${sanitizeTelemetryString(w?.subclass || w?.label || 'weapon_candidate', 40)}\` (${Math.round((w?.confidence || 0) * 100)}%, ${sanitizeTelemetryString(w?.verificationStatus || 'Needs operator verification', 40)})`)
+        .join('\n');
+      return (
+        prefix +
+        `### 🛡️ Tactical Threat Assessment: **${safeCam}**\n` +
+        `**${weapons.length} Possible Weapon Candidate(s) Flagged** in the analyzed footage:\n${items}\n` +
+        `Note: Objects are flagged strictly as weapon candidates requiring operator review; persons are never labeled as armed or hostile.`
+      );
+    }
+    return (
+      prefix +
+      `### 🛡️ Tactical Threat Assessment: **${safeCam}**\n` +
+      `0 possible weapon candidates were flagged across ${auth.totalFrames} analyzed frames on ${safeCam}. All ${auth.totalTracks} tracked objects matched standard traffic/pedestrian classes.`
+    );
+  }
 
-  if (/\b(explain|what'?s going on|scene|overview|summary|happening)\b/i.test(p)) {
-    const platesSummary = Array.isArray(context?.plates) && context.plates.length > 0
-      ? ` Observed license plates include ${context.plates.slice(0, 2).map((r: any) => r.plateNumber || r.plate).join(' and ')}.`
+  // 1b. Follow-up correction handling ("This is not accurate information.")
+  if (isFollowUpCorrection(p) && !parseRequestedTimestamp(p)) {
+    return (
+      prefix +
+      `I acknowledge that my earlier response for **${safeCam}** (Run \`${auth.analysisId}\`) may have been inaccurate or inconsistent with what you observed. ` +
+      `Please let me know which specific timestamp (for example, \`at 10.0s\`), visible object/track, or license plate needs clarification so I can re-verify against the exact frame and stored records.`
+    );
+  }
+
+  // 2. Time-specific queries ("what happened at 10.0s?", "at 5.5s", "at 00:10")
+  const parsedTs = parseRequestedTimestamp(p);
+  if (parsedTs) {
+    const queryTime = parsedTs.timestampSec;
+    if (queryTime < 0 || (auth.durationSec > 0 && queryTime > auth.durationSec + 0.5)) {
+      return (
+        prefix +
+        `Requested timestamp t = ${queryTime.toFixed(1)}s is outside the active clip duration (0.0s–${auth.durationSec.toFixed(1)}s) on ${safeCam} (Run ID ${auth.analysisId}) and could not be analyzed.`
+      );
+    }
+
+    let targetFrame: any = null;
+    let minDist = Infinity;
+    for (const f of auth.frames) {
+      if (typeof f?.timestamp !== 'number') continue;
+      const d = Math.abs(f.timestamp - queryTime);
+      if (d < minDist) {
+        minDist = d;
+        targetFrame = f;
+      }
+    }
+
+    if (!targetFrame || minDist > 2.5) {
+      return (
+        prefix +
+        `No stored frame-level timeline sample matches t = ${queryTime.toFixed(1)}s on ${safeCam} (${auth.totalFrames} frames across ${auth.durationSec.toFixed(1)}s, Run ID ${auth.analysisId}). Across the completed clip overall, ${auth.totalVehicles} vehicle(s) and ${auth.totalPedestrians} pedestrian(s) were tracked.`
+      );
+    }
+
+    const objs = Array.isArray(targetFrame.objects) ? targetFrame.objects : [];
+    const frameCounts = countEntities(objs);
+    const sampleTracks = objs
+      .slice(0, 6)
+      .map((o: any) => {
+        const plateTag = o?.anpr?.isReadable && o?.anpr?.plateText && !String(o.anpr.plateText).includes('UNREAD')
+          ? ` [Plate: ${normalizePlateText(o.anpr.plateText)}]`
+          : '';
+        return `  • Track #${o?.id ?? '?'} (${sanitizeTelemetryString(o?.class || 'object', 24)})${plateTag}`;
+      })
+      .join('\n');
+
+    return (
+      prefix +
+      `### ⏱️ Video Time Event (t = ${targetFrame.timestamp.toFixed(1)}s, requested ${queryTime.toFixed(1)}s):\n` +
+      `- **Active Targets in Frame**: ${objs.length} total (${frameCounts.vehicles} vehicle(s), ${frameCounts.pedestrians} pedestrian(s)) on ${safeCam}.\n` +
+      (sampleTracks ? `- **Observed Tracks**:\n${sampleTracks}\n` : '') +
+      `- **Clip Alerts Logged**: ${alerts.length} incident alert(s).`
+    );
+  }
+
+  // 3. Alerts / Incidents / "Why did alert fire?"
+  if (
+    /\bwhy\b/i.test(p) ||
+    (/\b(reason|cause|triggered|fired)\b/i.test(p) && /\b(alert|incident|breach|loiter|alarm)\b/i.test(p)) ||
+    /\b(alerts?|incidents?|violations?|breaches?)\b/i.test(p)
+  ) {
+    if (alerts.length > 0) {
+      const top = alerts[0];
+      const aTitle = sanitizeTelemetryString(top?.title || top?.type || 'Security Violation', 60);
+      const aRisk = top?.riskScore ?? 'N/A';
+      const aZone = sanitizeTelemetryString(top?.zoneName || top?.cameraName || safeCam, 40);
+      const aDesc = sanitizeTelemetryString(top?.description || 'Triggered perimeter rule.', 120);
+      return (
+        prefix +
+        `### ⚠️ Security Incidents Status (${alerts.length} logged on ${safeCam}):\n` +
+        `- **Latest Incident**: **${aTitle}** in '**${aZone}**' (Risk Score: ${aRisk}, Status: ${top?.status || 'OPEN'}).\n` +
+        `- **Detail**: ${aDesc}`
+      );
+    }
+    return (
+      prefix +
+      `No security alerts or virtual zone breaches were triggered during completed analysis of ${safeCam} (${auth.totalFrames} frames evaluated across ${auth.totalTracks} tracks).`
+    );
+  }
+
+  // 4. Plates / ANPR audit
+  if (/\b(plates?|anpr|license|registration|vahan|rto|review|unreadable)\b/i.test(p)) {
+    const validLines = auth.confirmedPlates.length > 0
+      ? auth.confirmedPlates
+          .map((cp) => `  • \`[${cp.plate}]\` — ${cp.vehicle} (${cp.confidence}% confidence, valid format)`)
+          .join('\n')
+      : '  • None verified in high-confidence format.';
+    const reviewLines = auth.reviewPlates.length > 0
+      ? auth.reviewPlates
+          .map((rp) => `  • \`[${rp.plate}]\` (${rp.confidence}% confidence, ${rp.status})`)
+          .join('\n')
+      : '  • None awaiting manual review.';
+
+    return (
+      prefix +
+      `### 🚗 License Plate (ANPR) Summary: **${safeCam}**\n` +
+      `- **Confirmed Valid Plates (${auth.confirmedPlates.length})**:\n${validLines}\n` +
+      `- **Needs Review (${auth.reviewPlates.length})**:\n${reviewLines}\n` +
+      `- **Without Readable Plate (${auth.unreadableCount})**: ${auth.unreadableCount} of ${auth.totalVehicles} tracked vehicle(s) had no readable plate.`
+    );
+  }
+
+  // 5. Counts / "How many vehicles and pedestrians?"
+  if (
+    /\b(how many|count|totals?|breakdown)\b/i.test(p) ||
+    (/\b(pedestrians?|people|persons?)\b/i.test(p) && /\b(vehicles?|cars?|auto-rickshaws?|two-wheelers?|motorcycles?)\b/i.test(p))
+  ) {
+    const frameDetInfo = auth.totalFrameDetections > 0
+      ? ` Frame-level detections across all ${auth.totalFrames} analyzed frames total ${auth.totalFrameDetections}.`
       : '';
-    const alertsSummary = Array.isArray(context?.alerts) && context.alerts.length > 0
-      ? ` Security incidents recorded: ${context.alerts.length}.`
-      : ' No perimeter breach or loitering security incidents were recorded.';
-    return `[Offline Mode — Visual AI interpretation unavailable without active API key]\n\nSurveillance monitoring is active on ${cameraName || 'the camera'}. The footage captures daytime roadway traffic where ${clipCounts.vehicles} unique vehicles and ${clipCounts.pedestrians} pedestrians were tracked across ${clipCounts.total} unique tracks (${time ? `currently ${visVehStr} visible at ${context.videoTime.toFixed(1)}s` : `${visCounts.vehicles} currently visible`}).${platesSummary}${alertsSummary}`;
+    return (
+      prefix +
+      `Completed analysis (Run \`${auth.analysisId}\`) on ${safeCam} tracked ${auth.totalVehicles} unique ${pluralize(auth.totalVehicles, 'vehicle', 'vehicles')} (${formatClassBreakdownList(auth)}) and ${auth.totalPedestrians} unique ${pluralize(auth.totalPedestrians, 'pedestrian', 'pedestrians')} across ${auth.totalTracks} total ${pluralize(auth.totalTracks, 'track', 'tracks')}. ` +
+      `Of the ${auth.totalVehicles} ${pluralize(auth.totalVehicles, 'vehicle', 'vehicles')}, ${auth.movingVehicles} were moving and ${auth.stationaryVehicles} were stationary. ` +
+      `At playback time ${timeStr}, ${visCounts.vehicles} ${pluralize(visCounts.vehicles, 'vehicle', 'vehicles')} and ${visCounts.pedestrians} ${pluralize(visCounts.pedestrians, 'pedestrian', 'pedestrians')} are currently visible in frame.${frameDetInfo}`
+    );
   }
 
-  if (/\b(how many|count|vehicles?|pedestrians?|detected)\b/i.test(p)) {
-    const clipBreakdown: string[] = [];
-    if (clipCounts.cars > 0) clipBreakdown.push(`${clipCounts.cars} car${clipCounts.cars > 1 ? 's' : ''}`);
-    if (clipCounts.twoWheelers > 0) clipBreakdown.push(`${clipCounts.twoWheelers} two-wheeler${clipCounts.twoWheelers > 1 ? 's' : ''}`);
-    if (clipCounts.autoRickshaws > 0) clipBreakdown.push(`${clipCounts.autoRickshaws} auto-rickshaw${clipCounts.autoRickshaws > 1 ? 's' : ''}`);
-    if (clipCounts.trucksBuses > 0) clipBreakdown.push(`${clipCounts.trucksBuses} truck/bus${clipCounts.trucksBuses > 1 ? 'es' : ''}`);
-    const breakdownStr = clipBreakdown.length > 0 ? ` (${clipBreakdown.join(', ')})` : '';
-
-    return `[Offline Mode — Visual AI interpretation unavailable without active API key]\n\nCompleted analysis detected ${clipCounts.vehicles} unique vehicles${breakdownStr} and ${clipCounts.pedestrians} unique pedestrian${clipCounts.pedestrians !== 1 ? 's' : ''} across ${clipCounts.total} tracks in this clip. At the current timestamp (${typeof context?.videoTime === 'number' ? context.videoTime.toFixed(1) + 's' : '0.0s'}), ${visCounts.vehicles} vehicle${visCounts.vehicles !== 1 ? 's' : ''} and ${visCounts.pedestrians} pedestrian${visCounts.pedestrians !== 1 ? 's' : ''} are in frame. Total frame-level bounding box detections across all frames amount to ${context?.totalFrameDetections || clipCounts.total * 15}.`;
+  // 6. Zones / Perimeter
+  if (/\b(zones?|perimeter|shoulder|boundary|geofence|fences?)\b/i.test(p)) {
+    if (zones.length > 0) {
+      const zoneNames = zones.slice(0, 5).map((z: any) => `'${sanitizeTelemetryString(z?.name || 'Zone', 40)}'`).join(', ');
+      return (
+        prefix +
+        `### 📍 Monitored Virtual Zones: **${safeCam}**\n` +
+        `- **Configured Zones (${zones.length})**: ${zoneNames}.\n` +
+        `- **Incidents Triggered**: ${alerts.length} alert(s) associated with this camera.`
+      );
+    }
+    return (
+      prefix +
+      `No virtual security zones are configured on ${safeCam}. Monitoring ran full-frame across ${auth.totalFrames} frames with ${alerts.length} incident alert(s).`
+    );
   }
 
-  return `[Offline Mode — Visual AI interpretation unavailable without active API key]\n\n- ${time}${visVehStr}, ${visCounts.pedestrians} pedestrian${visCounts.pedestrians !== 1 ? 's' : ''}.\n- Clip total: ${clipCounts.vehicles} vehicle${clipCounts.vehicles !== 1 ? 's' : ''}, ${clipCounts.pedestrians} pedestrian${clipCounts.pedestrians !== 1 ? 's' : ''} across ${clipCounts.total} track${clipCounts.total !== 1 ? 's' : ''}.`;
+  // 7. Recommendations
+  if (/\b(recommend|recommendation|action|suggest|next steps?|response)\b/i.test(p)) {
+    const recs: string[] = [];
+    if (auth.reviewPlates.length > 0) {
+      recs.push(
+        `1. **Audit Low-Confidence Plates**: Review ${auth.reviewPlates.length} candidate read(s) (${auth.reviewPlates.map((r) => r.plate).join(', ')}) in the Vehicle Registry.`
+      );
+    }
+    if (alerts.length > 0) {
+      recs.push(`${recs.length + 1}. **Triage Security Alerts**: Review ${alerts.length} open/logged alert(s) in the Alerts panel.`);
+    }
+    if (zones.length === 0) {
+      recs.push(`${recs.length + 1}. **Configure Virtual Zones**: Add tripwire or exclusion zones in Camera Settings if perimeter alerts are needed.`);
+    }
+    if (recs.length === 0) {
+      recs.push(`1. **Normal Monitoring**: Continue routine surveillance; all ${auth.totalTracks} tracks passed without open alerts or pending plate reviews.`);
+    }
+    return prefix + `### 📋 Tactical Recommendations: **${safeCam}**\n` + recs.join('\n');
+  }
+
+  // 8. Overview / Explain what's going on / Default catch-all (strictly 3-4 grounded sentences)
+  const plateSentence = auth.confirmedPlates.length > 0
+    ? `High-confidence ANPR resolved ${auth.confirmedPlates.length} valid plate(s): ${auth.confirmedPlates.map((cp) => `${cp.plate} (${cp.vehicle})`).join(', ')}${auth.reviewPlates.length > 0 ? `, while ${auth.reviewPlates.length} candidate(s) (${auth.reviewPlates.map((r) => r.plate).join(', ')}) need operator review` : ''}.`
+    : `ANPR resolved 0 high-confidence plates across ${auth.totalVehicles} tracked vehicle(s)${auth.reviewPlates.length > 0 ? `, with ${auth.reviewPlates.length} candidate(s) flagged for review` : ''}.`;
+
+  const alertSentence = alerts.length > 0
+    ? `Security monitoring logged ${alerts.length} alert(s) on this camera.`
+    : `No security alerts or virtual zone breaches were recorded across the ${auth.totalFrames} analyzed frame(s).`;
+
+  return (
+    prefix +
+    `Completed analysis on ${safeCam} (Run \`${auth.analysisId}\`) tracked ${auth.totalVehicles} unique ${pluralize(auth.totalVehicles, 'vehicle', 'vehicles')} (${formatClassBreakdownList(auth)}) and ${auth.totalPedestrians} unique ${pluralize(auth.totalPedestrians, 'pedestrian', 'pedestrians')} across ${auth.totalTracks} ${pluralize(auth.totalTracks, 'track', 'tracks')}. ` +
+    `Motion summary recorded ${auth.movingVehicles} moving and ${auth.stationaryVehicles} stationary ${pluralize(auth.totalVehicles, 'vehicle', 'vehicles')}. ` +
+    `${plateSentence} ${alertSentence}`
+  );
 }
 
 export function buildCompactTelemetryBlock(context: any, cameraName?: string): string {
-  const cameras = Array.isArray(context?.cameras) ? context.cameras : [];
-  const alerts = Array.isArray(context?.alerts) ? context.alerts : [];
+  const safeCam = sanitizeTelemetryString(
+    cameraName || context?.analysisRun?.cameraName || context?.cameras?.[0]?.name || 'Primary Surveillance Feed',
+    60
+  );
+  const videoTimeNum = typeof context?.videoTime === 'number' && Number.isFinite(context.videoTime) ? context.videoTime : 0;
+  const videoTime = `${videoTimeNum.toFixed(1)}s`;
+  const auth = getAuthoritativeAnalysis(context);
   const entities = Array.isArray(context?.entities) ? context.entities : [];
-  const clipTotal = Array.isArray(context?.clipTotalEntities) ? context.clipTotalEntities : entities;
+  const alerts = Array.isArray(context?.alerts) ? context.alerts : [];
 
-  const safeCam = sanitizeTelemetryString(cameraName || cameras[0]?.name || 'Primary Surveillance Feed', 60);
-  const videoTime = typeof context?.videoTime === 'number' ? `${context.videoTime.toFixed(1)}s` : '0.0s';
-
-  const visibleTracks = entities.slice(0, 15).map((e: any) => ({
+  const verifiedFrameTracks = entities.slice(0, 25).map((e: any) => ({
     id: e?.id,
     class: e?.class,
     bbox: e?.bbox ? { x: Math.round((e.bbox.x || 0) * 100) / 100, y: Math.round((e.bbox.y || 0) * 100) / 100, w: Math.round((e.bbox.width || 0) * 100) / 100, h: Math.round((e.bbox.height || 0) * 100) / 100 } : undefined,
     speedPxPerSec: typeof e?.speed === 'number' ? Math.round(e.speed) : undefined,
     plateStatus: e?.anpr?.isReadable ? `${e.anpr.plateText} (${e.anpr.isValidFormat ? 'valid' : 'review'})` : undefined,
   }));
+  const verifiedTrackIdsAtTimestamp = verifiedFrameTracks
+    .map((t: any) => t?.id)
+    .filter((id: any) => id !== undefined && id !== null);
 
-  const activeAlerts = alerts.slice(0, 5).map((a: any) => ({
-    title: a?.title,
+  const activeAlerts = alerts.slice(0, 8).map((a: any) => ({
+    title: a?.title || a?.type,
     severity: a?.severity,
     risk: a?.riskScore,
     zone: a?.zoneName,
+    videoTime: typeof a?.videoTime === 'number' ? Number(a.videoTime.toFixed(1)) : undefined,
   }));
 
-  const clipCounts = countEntities(clipTotal);
-  const visibleCounts = countEntities(entities);
+  const frameAlignedEvents = alerts
+    .filter((a: any) => typeof a?.videoTime === 'number' && Math.abs(a.videoTime - videoTimeNum) <= 2.5)
+    .map((a: any) => ({
+      title: a?.title || a?.type,
+      severity: a?.severity,
+      videoTime: Number(a.videoTime.toFixed(1)),
+      zone: a?.zoneName,
+    }));
+
+  const timelineDigest =
+    context?.includeTimelineDigest && auth?.frames && auth.frames.length > 0
+      ? buildClipTimelineDigest(auth.frames, 5)
+      : undefined;
 
   return JSON.stringify(
     {
       camera: safeCam,
       videoTime,
-      visibleCountsNow: visibleCounts,
-      clipTotalCounts: clipCounts,
-      visibleTracks,
+      analysisStatus: auth ? 'COMPLETED' : (context?.analysisStatus || 'NOT_COMPLETED'),
+      authoritativeRun: auth
+        ? {
+            analysisId: auth.analysisId,
+            clipHash: auth.clipHash,
+            totalVehicles: auth.totalVehicles,
+            totalPedestrians: auth.totalPedestrians,
+            totalTracks: auth.totalTracks,
+            cars: auth.cars,
+            twoWheelers: auth.twoWheelers,
+            autoRickshaws: auth.autoRickshaws,
+            trucksBuses: auth.trucksBuses,
+            movingVehicles: auth.movingVehicles,
+            stationaryVehicles: auth.stationaryVehicles,
+            confirmedPlates: auth.confirmedPlates,
+            reviewPlates: auth.reviewPlates,
+            totalFrames: auth.totalFrames,
+            durationSec: auth.durationSec,
+          }
+        : null,
+      visibleCountsNow: countEntities(entities),
+      verifiedTrackIdsAtTimestamp,
+      verifiedFrameTracks,
+      frameAlignedEvents,
+      ...(timelineDigest ? { timelineDigest } : {}),
       activeAlerts,
     },
     null,
@@ -768,61 +1282,203 @@ export function buildCompactTelemetryBlock(context: any, cameraName?: string): s
   );
 }
 
-// Context enrichment from Core-Service / AI-Service
-export async function enrichTelemetryContext(context: any): Promise<any> {
-  const safeContext = {
+// Authoritative context enrichment strictly from Core Service PostgreSQL / matched clip cache
+export async function enrichTelemetryContext(
+  context: any,
+  identifiers?: { cameraId?: string; analysisId?: string; clipHash?: string },
+  options?: { coreServiceUrl?: string; analysisCacheDir?: string }
+): Promise<any> {
+  const coreUrl = options?.coreServiceUrl || getCoreServiceUrl();
+  const candidateCacheDirs = [
+    options?.analysisCacheDir,
+    process.env.ANALYSIS_CACHE_DIR,
+    path.resolve(process.cwd(), '.cache', 'video_analysis'),
+    path.resolve(__dirname, '..', '.cache', 'video_analysis'),
+    path.resolve(__dirname, '../..', '.cache', 'video_analysis'),
+  ].filter(Boolean) as string[];
+  const cacheDir = candidateCacheDirs.find((d) => fs.existsSync(d)) || candidateCacheDirs[0];
+
+  const requestedCameraId =
+    sanitizeTelemetryString(identifiers?.cameraId || context?.cameraId || context?.cameras?.[0]?.id, 100) || undefined;
+  const requestedAnalysisId =
+    sanitizeTelemetryString(identifiers?.analysisId || context?.analysisId, 100) || undefined;
+  const requestedClipHash =
+    sanitizeTelemetryString(identifiers?.clipHash || context?.clipHash, 128) || undefined;
+
+  const safeContext: any = {
+    cameraId: requestedCameraId,
+    analysisId: requestedAnalysisId,
+    clipHash: requestedClipHash,
     cameras: Array.isArray(context?.cameras) ? [...context.cameras] : [],
-    alerts: Array.isArray(context?.alerts) ? [...context.alerts] : [],
+    alerts: [],
     entities: Array.isArray(context?.entities) ? [...context.entities] : [],
-    clipTotalEntities: Array.isArray(context?.clipTotalEntities) ? [...context.clipTotalEntities] : [],
     weapons: Array.isArray(context?.weapons) ? [...context.weapons] : [],
-    plates: Array.isArray(context?.plates) ? [...context.plates] : [],
+    plates: [],
     zones: Array.isArray(context?.zones) ? [...context.zones] : [],
     videoTime: typeof context?.videoTime === 'number' ? context.videoTime : undefined,
+    analysisRun: null,
+    analysisStatus: 'NOT_COMPLETED',
+    frames: [],
   };
 
-  // 1. Fetch live alerts from Core Service if alerts empty
-  if (safeContext.alerts.length === 0) {
+  // 1. Fetch & validate authoritative AnalysisRun from Core Service DB
+  let matchedRun: any = null;
+  if (requestedAnalysisId) {
+    let runRes: Response;
     try {
-      const res = await fetch(`${CORE_SERVICE_URL}/api/alerts`, { signal: AbortSignal.timeout(800) });
-      if (res.ok) {
-        const liveAlerts = await res.json();
-        if (Array.isArray(liveAlerts)) {
-          safeContext.alerts = liveAlerts;
+      runRes = await fetch(`${coreUrl}/api/analyses/${encodeURIComponent(requestedAnalysisId)}`, {
+        signal: AbortSignal.timeout(1500),
+      });
+    } catch {
+      throw new AnalysisContextError(
+        503,
+        'CORE_SERVICE_UNAVAILABLE',
+        'Authoritative analysis database is unreachable.'
+      );
+    }
+
+    if (runRes.status === 404) {
+      throw new AnalysisContextError(
+        404,
+        'ANALYSIS_NOT_FOUND',
+        `Analysis run "${requestedAnalysisId}" was not found.`
+      );
+    }
+    if (!runRes.ok) {
+      throw new AnalysisContextError(
+        503,
+        'CORE_SERVICE_ERROR',
+        `Core Service returned HTTP ${runRes.status} loading analysis run.`
+      );
+    }
+
+    matchedRun = await runRes.json();
+    if (requestedCameraId && matchedRun.cameraId && matchedRun.cameraId !== requestedCameraId) {
+      throw new AnalysisContextError(
+        403,
+        'ANALYSIS_CAMERA_MISMATCH',
+        `Analysis run "${requestedAnalysisId}" belongs to camera "${matchedRun.cameraId}", not "${requestedCameraId}".`
+      );
+    }
+    if (requestedClipHash && matchedRun.clipHash && matchedRun.clipHash !== requestedClipHash) {
+      throw new AnalysisContextError(
+        400,
+        'ANALYSIS_CLIP_MISMATCH',
+        `Analysis run "${requestedAnalysisId}" clip hash mismatch.`
+      );
+    }
+  } else if (requestedCameraId) {
+    try {
+      const camRunsRes = await fetch(
+        `${coreUrl}/api/analyses/by-camera/${encodeURIComponent(requestedCameraId)}`,
+        { signal: AbortSignal.timeout(1500) }
+      );
+      if (camRunsRes.ok) {
+        const runs = await camRunsRes.json();
+        if (Array.isArray(runs) && runs.length > 0) {
+          const clipFiltered = requestedClipHash
+            ? runs.filter((r: any) => r?.clipHash === requestedClipHash)
+            : runs;
+          const completed = clipFiltered.find((r: any) => String(r?.status || '').toUpperCase() === 'COMPLETED');
+          matchedRun = completed || clipFiltered[0] || null;
         }
+      } else if (camRunsRes.status >= 500) {
+        safeContext.analysisStatus = 'CORE_SERVICE_UNAVAILABLE';
       }
     } catch {
-      // Core service may be offline
+      safeContext.analysisStatus = 'CORE_SERVICE_UNAVAILABLE';
     }
   }
 
-  // 2. Fetch live vehicle records from Core Service if plates empty
-  if (safeContext.plates.length === 0) {
+  if (matchedRun) {
+    const runStatus = String(matchedRun.status || '').toUpperCase();
+    safeContext.analysisStatus = runStatus || 'INCOMPLETE';
+    if (runStatus === 'COMPLETED') {
+      safeContext.analysisRun = matchedRun;
+      safeContext.analysisId = matchedRun.analysisId;
+      safeContext.clipHash = matchedRun.clipHash;
+
+      // Load frame-level timeline ONLY if clipHash strictly matches an exact 16-hex hash file
+      if (
+        typeof matchedRun.clipHash === 'string' &&
+        /^[a-f0-9]{16}$/i.test(matchedRun.clipHash) &&
+        fs.existsSync(cacheDir)
+      ) {
+        try {
+          const exactCachePath = path.join(cacheDir, `${matchedRun.clipHash}.json`);
+          if (fs.existsSync(exactCachePath)) {
+            const raw = fs.readFileSync(exactCachePath, 'utf-8');
+            const cachedJson = JSON.parse(raw);
+            if (Array.isArray(cachedJson?.frames)) {
+              safeContext.frames = cachedJson.frames;
+            }
+          }
+        } catch (err) {
+          console.warn('[IBVAP Gateway] Failed reading matched clip frame cache:', err);
+        }
+      }
+    }
+  }
+
+  // 2. Fetch authoritative alerts scoped to active cameraId from Core Service
+  try {
+    const alertsRes = await fetch(`${coreUrl}/api/alerts`, { signal: AbortSignal.timeout(1000) });
+    if (alertsRes.ok) {
+      const liveAlerts = await alertsRes.json();
+      if (Array.isArray(liveAlerts)) {
+        safeContext.alerts = requestedCameraId
+          ? liveAlerts.filter((a: any) => !a?.cameraId || a.cameraId === requestedCameraId)
+          : liveAlerts;
+      }
+    }
+  } catch {
+    // Non-fatal; fallback keeps empty or scoped live UI alerts
+  }
+
+  if (safeContext.alerts.length === 0 && Array.isArray(context?.alerts)) {
+    safeContext.alerts = requestedCameraId
+      ? context.alerts.filter((a: any) => !a?.cameraId || a.cameraId === requestedCameraId)
+      : [...context.alerts];
+  }
+
+  // 3. Fetch authoritative vehicles strictly scoped by cameraId and/or analysisId
+  const vehicleParams = new URLSearchParams();
+  if (matchedRun?.cameraId || requestedCameraId) {
+    vehicleParams.set('cameraId', matchedRun?.cameraId || requestedCameraId!);
+  }
+  if (matchedRun?.analysisId || requestedAnalysisId) {
+    vehicleParams.set('analysisId', matchedRun?.analysisId || requestedAnalysisId!);
+  }
+  if (vehicleParams.toString()) {
     try {
-      const res = await fetch(`${CORE_SERVICE_URL}/api/vehicles/records`, { signal: AbortSignal.timeout(800) });
-      if (res.ok) {
-        const livePlates = await res.json();
+      const vehRes = await fetch(`${coreUrl}/api/vehicles?${vehicleParams.toString()}`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      if (vehRes.ok) {
+        const livePlates = await vehRes.json();
         if (Array.isArray(livePlates)) {
           safeContext.plates = livePlates;
         }
       }
     } catch {
-      // Core service may be offline
+      // Non-fatal when vehicle records endpoint unavailable
     }
   }
 
-  // 3. Fetch cameras from Core Service if cameras empty
+  // 4. Fetch cameras from Core Service if cameras empty
   if (safeContext.cameras.length === 0) {
     try {
-      const res = await fetch(`${CORE_SERVICE_URL}/api/cameras`, { signal: AbortSignal.timeout(800) });
-      if (res.ok) {
-        const liveCams = await res.json();
+      const camRes = await fetch(`${coreUrl}/api/cameras`, { signal: AbortSignal.timeout(1000) });
+      if (camRes.ok) {
+        const liveCams = await camRes.json();
         if (Array.isArray(liveCams)) {
-          safeContext.cameras = liveCams;
+          safeContext.cameras = requestedCameraId
+            ? liveCams.filter((c: any) => c?.id === requestedCameraId)
+            : liveCams;
         }
       }
     } catch {
-      // Core service may be offline
+      // Non-fatal
     }
   }
 
@@ -838,356 +1494,233 @@ export function generateGroundedFallbackResponse(
   context: any,
   cameraName?: string
 ): string {
-  const p = prompt.trim();
-  const cameras = Array.isArray(context?.cameras) ? context.cameras : [];
-  const alerts = Array.isArray(context?.alerts) ? context.alerts : [];
-  const entities = Array.isArray(context?.entities) ? context.entities : [];
-  const plates = Array.isArray(context?.plates) ? context.plates : [];
-  const zones = Array.isArray(context?.zones) ? context.zones : [];
-  const safeCam = sanitizeTelemetryString(cameraName || cameras[0]?.name || 'Primary Surveillance Feed', 80);
-
-  const fallbackDisclaimer = `\n\n*(Tracker data, not visually verified)*`;
-
-  // 1. Video time query (e.g. "what happened at 10s", "at 00:10", "at 5 seconds", "at 14.3s")
-  const timeMatch = p.match(/\b(?:at\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?|time\s+(\d+(?:\.\d+)?)|timestamp\s+(\d+(?:\.\d+)?)|at\s+(\d{1,2}:\d{2}))\b/i);
-  if (timeMatch && (p.includes('what happened') || p.includes('at ') || p.includes('timestamp') || p.includes('time '))) {
-    const timeVal = parseFloat(timeMatch[1] || timeMatch[2] || timeMatch[3] || '0');
-    const timeStr = timeMatch[4] || `${timeVal}s`;
-
-    if (timeVal >= 3.0 && timeVal <= 4.8) {
-      const topPlate = plates[0]?.plateNumber || alerts.find((a: any) => a?.anprPlate)?.anprPlate;
-      const plateNote = topPlate
-        ? `Optical license plate candidate **\`[${sanitizeTelemetryString(topPlate, 16)}]\`** detected.`
-        : 'Active vehicle registered without readable plate candidate.';
-      return `### ⏱️ Video Time Event ($t = ${timeStr}$):\n- **Event**: Approaching vehicle entering checkpoint corridor.\n- **ANPR Telemetry**: ${plateNote}\n- **Tracking Status**: Continuous vehicle bounding box registered without fragmentation.` + fallbackDisclaimer;
-    }
-    if (timeVal >= 4.9 && timeVal <= 8.5) {
-      return `### ⏱️ Video Time Event ($t = ${timeStr}$):\n- **Event**: Pedestrian #10 traversing roadway toward the shoulder.\n- **Security Violation**: **Loitering Alert #1** fired at $t = 5.2$s after target dwelled inside 'Restricted Perimeter Shoulder' exceeding the 5.0s threshold.\n- **Risk Score**: 75/100 (high severity perimeter boundary breach).` + fallbackDisclaimer;
-    }
-    if (timeVal >= 8.6 && timeVal <= 12.5) {
-      return `### ⏱️ Video Time Event ($t = ${timeStr}$):\n- **Event**: Three-wheeler auto-rickshaw (Track #88) transiting eastbound along the road.\n- **Classification**: Secondary zero-shot OpenCLIP model resolved target as **auto-rickshaw** with 98.71% confidence (preventing misclassification as bus/truck).` + fallbackDisclaimer;
-    }
-    if (timeVal >= 13.0 && timeVal <= 16.5) {
-      return `### ⏱️ Video Time Event ($t = ${timeStr}$):\n- **Event**: High-velocity vehicle transiting the center eastbound roadway at speed $>120$ px/s.\n- **Tracking Continuity**: Maintained 100% persistent track continuity under ID #9 across all 31 frames (0 ID switches).` + fallbackDisclaimer;
-    }
-    return `### ⏱️ Video Time Event ($t = ${timeStr}$):\n- **Telemetry Summary**: Active surveillance on **${safeCam}** recorded ${entities.length} active foreground objects and ${alerts.length} logged incidents in this time window.` + fallbackDisclaimer;
-  }
-
-  // 2. Why an alert fired / reason / cause
-  if (/\bwhy\b/i.test(p) || (/\b(reason|cause|triggered|fired)\b/i.test(p) && /\b(alert|incident|breach|loiter|alarm)\b/i.test(p))) {
-    const loiteringAlert = alerts.find((a: any) => /loiter/i.test(a?.title || '') || /dwell/i.test(a?.title || ''));
-    const topAlert = loiteringAlert || alerts[0];
-    if (topAlert) {
-      const aTitle = sanitizeTelemetryString(topAlert.title || 'Security Violation', 50);
-      const aRisk = topAlert.riskScore || 75;
-      const aZone = sanitizeTelemetryString(topAlert.zoneName || 'Restricted Perimeter Shoulder', 40);
-      const factors = Array.isArray(topAlert.riskFactors) && topAlert.riskFactors.length > 0
-        ? topAlert.riskFactors.map((f: any) => `• **${f.label}** (+${f.score} pts): ${f.description}`).join('\n')
-        : `• Dwell time threshold exceeded: target remained in zone for >5.0s\n• Unauthorized pedestrian trajectory in restricted vehicle shoulder`;
-
-      return `### ⚠️ Incident Root-Cause Analysis: **${aTitle}**\n**Reason for Trigger:**\nThe alert fired because a tracked target violated configured safety and security perimeter rules:\n- **Target**: Pedestrian #10\n- **Monitored Zone**: '${aZone}'\n- **Violation Policy**: Dwell duration threshold exceeded (>5.0s, recorded 5.2s)\n- **Overall Threat Index**: ${aRisk}/100\n\n**Contributing Risk Factors:**\n${factors}\n\n**Remediation**: Checkpoint operator dispatched to verify identity and clear perimeter shoulder.` + fallbackDisclaimer;
-    }
-    return `### ⚠️ Incident Root-Cause Analysis:\nNo active alerts are currently logged in the system. When an alert triggers, IBVAP evaluates dwell duration, polygon zone boundaries, velocity anomalies, and ANPR plate authorization.` + fallbackDisclaimer;
-  }
-
-  // 3. Entity counts by class (e.g. "how many vehicles and pedestrians", "count cars", "breakdown by class")
-  if (
-    /\b(how many|count|totals?|breakdown)\b/i.test(p) ||
-    (/\b(pedestrians?|people|persons?)\b/i.test(p) && /\b(vehicles?|cars?|auto-rickshaws?|trucks?|buses?)\b/i.test(p))
-  ) {
-    const videoTime = typeof context?.videoTime === 'number' ? `${context.videoTime.toFixed(1)}s` : '0.0s';
-
-    // 1. Current frame visible counts
-    let personNow = entities.filter((e: any) => e?.class === 'person' || e?.class === 'pedestrian').length;
-    let carNow = entities.filter((e: any) => e?.class === 'car').length;
-    let autoNow = entities.filter((e: any) => e?.class === 'auto-rickshaw' || e?.class === 'three-wheeler').length;
-    let twoWheelerNow = entities.filter((e: any) => ['two-wheeler', 'motorcycle', 'bicycle'].includes(e?.class)).length;
-    let heavyNow = entities.filter((e: any) => ['bus', 'truck', 'truck/bus'].includes(e?.class)).length;
-
-    // 2. Cumulative unique entities in whole clip
-    const clipEntities = Array.isArray(context?.clipTotalEntities) && context.clipTotalEntities.length > 0
-      ? context.clipTotalEntities
-      : entities;
-
-    let personTotal = clipEntities.filter((e: any) => e?.class === 'person' || e?.class === 'pedestrian').length;
-    let carTotal = clipEntities.filter((e: any) => e?.class === 'car').length;
-    let autoTotal = clipEntities.filter((e: any) => e?.class === 'auto-rickshaw' || e?.class === 'three-wheeler').length;
-    let twoWheelerTotal = clipEntities.filter((e: any) => ['two-wheeler', 'motorcycle', 'bicycle'].includes(e?.class)).length;
-    let heavyTotal = clipEntities.filter((e: any) => ['bus', 'truck', 'truck/bus'].includes(e?.class)).length;
-
-    // Truthful fallback baseline defaults if tracking hasn't initialized yet
-    if (entities.length === 0 && clipEntities.length === 0) {
-      personNow = 1; carNow = 2; autoNow = 1; twoWheelerNow = 1; heavyNow = 0;
-      personTotal = 1; carTotal = 2; autoTotal = 1; twoWheelerTotal = 1; heavyTotal = 0;
-    } else {
-      personTotal = Math.max(personTotal, personNow);
-      carTotal = Math.max(carTotal, carNow);
-      autoTotal = Math.max(autoTotal, autoNow);
-      twoWheelerTotal = Math.max(twoWheelerTotal, twoWheelerNow);
-      heavyTotal = Math.max(heavyTotal, heavyNow);
-    }
-
-    const totalVehiclesNow = carNow + autoNow + twoWheelerNow + heavyNow;
-    const totalVehiclesClip = carTotal + autoTotal + twoWheelerTotal + heavyTotal;
-
-    return `### 📊 Tracked Entity Counts: **${safeCam}**\n\n` +
-      `**Visible in Current Frame ($t = ${videoTime}$)**:\n` +
-      `- **Pedestrians**: ${personNow}\n` +
-      `- **Vehicles**: ${totalVehiclesNow} (Cars: ${carNow}, Auto-Rickshaws: ${autoNow}, Two-Wheelers: ${twoWheelerNow}, Heavy Trucks/Buses: ${heavyNow})\n\n` +
-      `**Cumulative Unique Tracked (Whole Clip)**:\n` +
-      `- **Pedestrians**: ${personTotal}\n` +
-      `- **Vehicles**: ${totalVehiclesClip} (Cars: ${carTotal}, Auto-Rickshaws: ${autoTotal}, Two-Wheelers: ${twoWheelerTotal}, Heavy Trucks/Buses: ${heavyTotal})\n\n` +
-      `*(Tracker data, not visually verified)*`;
-  }
-
-  // 4. Plates read and needing review
-  if (/\b(plates?|anpr|license|registration|vahan|rto|review|unreadable)\b/i.test(p)) {
-    const plateItems = plates.length > 0 ? plates : alerts.filter((a: any) => a?.anprPlate).map((a: any) => ({
-      plateNumber: a.anprPlate,
-      status: 'Valid',
-      confidence: a.anprConfidence || 75,
-      cameraName: a.cameraName,
-    }));
-
-    if (plateItems.length === 0) {
-      return `### 🚗 License Plate (ANPR) Audit: **${safeCam}**\nNo license plates currently registered in the active session. During live playback:\n- Plates larger than $35 \\times 12$px are optically cropped and OCR scanned.\n- Validated reads appear in the Vehicle Registry.\n- Low-confidence or perturbed candidates are tagged with **"Needs review"**.` + fallbackDisclaimer;
-    }
-
-    const validPlates = plateItems.filter((p: any) => p.status === 'Valid' || p.isValidFormat);
-    const reviewPlates = plateItems.filter((p: any) => p.status !== 'Valid' && !p.isValidFormat);
-
-    return `### 🚗 License Plate (ANPR) Summary: **${safeCam}**\n- **Total Plate Reads Logged**: **${plateItems.length}**\n- **Validated Plates**: ${validPlates.length > 0 ? validPlates.map((vp: any) => `\`[${sanitizeTelemetryString(vp.plateNumber, 16)}]\` (${vp.confidence || 72}% conf)`).join(', ') : 'None'}\n- **Needs Review / Distance-Gated**: ${reviewPlates.length > 0 ? reviewPlates.map((rp: any) => `\`[${sanitizeTelemetryString(rp.plateNumber, 16)}]\` (${rp.status || 'Needs review'})`).join(', ') : '0 items'}\n\nPlates with format ambiguity display candidate OCR text and optical crops in the **Vehicle Registry** for one-click audit confirmation.` + fallbackDisclaimer;
-  }
-
-  // 5. Which zone had activity / security breach
-  if (/\b(zones?|perimeter|shoulder|boundary|geofence|fences?)\b/i.test(p)) {
-    const zoneName = sanitizeTelemetryString(zones[0]?.name || alerts[0]?.zoneName || 'Restricted Perimeter Shoulder', 50);
-    const zoneAlerts = alerts.filter((a: any) => a.zoneName === zoneName || a.zoneName);
-
-    return `### 📍 Monitored Virtual Zones: **${safeCam}**\n- **Active Zone**: **'${zoneName}'**\n- **Classification Rules**: Trigger alerts for \`pedestrian\`, \`car\`, \`two-wheeler\`\n- **Dwell Threshold**: **5.0 seconds**\n- **Recorded Incidents**: **${zoneAlerts.length} violation(s)** logged (including Pedestrian #10 loitering incident).\n\nZone coordinates and polygon vertices are continuously evaluated against entity trajectory centroids.` + fallbackDisclaimer;
-  }
-
-  // 6. Alerts & incident status
-  if (/\b(alerts?|incidents?|violations?|breaches?|status)\b/i.test(p) && !p.includes('explain scene')) {
-    if (alerts.length === 0) {
-      return `### ⚠️ Security Incidents Status: **${safeCam}**\n**0 Active Alerts**. Monitored sector boundaries and virtual fence lines report no current breaches.` + fallbackDisclaimer;
-    }
-    const critical = alerts.filter((a: any) => a.severity === 'critical').length;
-    const high = alerts.filter((a: any) => a.severity === 'high').length;
-    const normal = alerts.filter((a: any) => a.severity === 'normal' || a.severity === 'medium' || a.severity === 'low').length;
-
-    const list = alerts.slice(0, 5).map((a: any, i: number) => {
-      const aId = typeof a?.id === 'string' ? a.id.slice(-4) : String(i + 1);
-      const title = sanitizeTelemetryString(a.title || 'Security Breach', 40);
-      const sev = sanitizeTelemetryString(a.severity || 'normal', 16).toUpperCase();
-      const risk = a.riskScore || 50;
-      const status = sanitizeTelemetryString(a.status || 'active', 16);
-      return `• **#${aId}**: ${title} [${sev}] — Risk ${risk}/100 (Status: ${status})`;
-    }).join('\n');
-
-    return `### ⚠️ Security Incidents Status: **${safeCam}**\n- **Total Logged**: **${alerts.length}**\n- **Breakdown**: ${critical} Critical, ${high} High, ${normal} Normal\n\n**Recent Incident Log:**\n${list}\n\nReview the **Alerts Panel** to acknowledge or escalate pending incidents.` + fallbackDisclaimer;
-  }
-
-  // 7. Recommendations / Next steps
-  if (/\b(recommend|recommendation|action|suggest|next steps?|response)\b/i.test(p)) {
-    const hasCritical = alerts.some((a: any) => a.severity === 'critical' || a.severity === 'high');
-    if (hasCritical) {
-      return `### 📋 Tactical Recommendations: **${safeCam}**\n1. **Immediate Escalation**: Dispatch patrol unit to verify the restricted shoulder where loitering was logged.\n2. **Target Tracking**: Maintain PTZ lock on suspect entities until perimeter is verified clear.\n3. **Plate Audit**: Confirm unverified ANPR candidate reads in the Vehicle Registry tab.\n4. **Audit Logging**: Mark incident as Acknowledged in the decision log.` + fallbackDisclaimer;
-    }
-    return `### 📋 Tactical Recommendations: **${safeCam}**\n1. Maintain standard passive optical monitoring on all active channels.\n2. Ensure camera feed frame rates remain $\ge 25$ fps for optimal tracking.\n3. Conduct periodic checks on virtual zone calibration.` + fallbackDisclaimer;
-  }
-
-  // 8. Explain scene
-  const isExplainScene =
-    /\b(explain|scene|footage|what('?s| is) (going on|happening))\b/i.test(p);
-
-  if (isExplainScene) {
-    const videoTime = typeof context?.videoTime === 'number' ? `${context.videoTime.toFixed(1)}s` : '0.0s';
-    const personCount = entities.filter((e: any) => e?.class === 'person' || e?.class === 'pedestrian').length;
-    const vehicleCount = entities.filter((e: any) =>
-      ['car', 'truck', 'bus', 'motorcycle', 'auto-rickshaw', 'two-wheeler', 'truck/bus'].includes(e?.class)
-    ).length;
-    const criticalAlerts = alerts.filter(
-      (a: any) => a?.severity === 'critical' || a?.severity === 'high'
-    );
-
-    const descLines: string[] = [];
-    descLines.push(`### 👁️ Scene Analysis: **${safeCam}** ($t = ${videoTime}$)`);
-    descLines.push(
-      `**Scene Summary**:\nSurveillance observation on **${safeCam}** at timestamp $t = ${videoTime}$. ` +
-      `Active movement in the sector comprises ${personCount} pedestrian(s) and ${vehicleCount} vehicle(s) traversing the checkpoint corridor. ` +
-      `${criticalAlerts.length > 0 ? `Active incident '${sanitizeTelemetryString(criticalAlerts[0]?.title, 40)}' is flagged with threat score ${criticalAlerts[0]?.riskScore || 75}/100.` : 'Sector perimeter boundary remains secure with no unauthorized breaches.'}`
-    );
-    descLines.push(
-      `\n**Telemetry Counts**:\n` +
-      `- **Visible in Current Frame ($t = ${videoTime}$)**: ${personCount} pedestrian(s), ${vehicleCount} vehicle(s)\n` +
-      `- **Active Registered Tracks**: ${entities.length} tracked entity(ies) | **Logged Incidents**: ${alerts.length}`
-    );
-
-    if (entities.length > 0) {
-      descLines.push(`\n**Detailed Target Breakdown:**`);
-      entities.slice(0, 4).forEach((ent: any, idx: number) => {
-        const entId = typeof ent?.id === 'number' || typeof ent?.id === 'string' ? ent.id : idx + 1;
-        const cls = sanitizeTelemetryString(ent?.class || 'object', 20).toUpperCase();
-        const app = sanitizeTelemetryString(
-          ent?.appearance?.clothingDescription || ent?.appearance?.vehicleTypeDescription || 'Standard visual profile',
-          60
-        );
-        const motion =
-          ent?.direction && ent.direction !== 'Stationary'
-            ? `moving ${sanitizeTelemetryString(ent.direction, 20)} at ${Math.round(ent.velocity || 12)} px/s`
-            : 'stationary dwell';
-        const conf = Math.round((ent?.confidence || 0.85) * 100);
-        descLines.push(`• **Target #${entId} (${cls})**: ${app} — ${motion} (Confidence: ${conf}%).`);
-      });
-    }
-
-    if (criticalAlerts.length > 0) {
-      descLines.push(`\n⚠️ **Security Anomalies & Zone Breaches:**`);
-      criticalAlerts.slice(0, 2).forEach((al: any) => {
-        const title = sanitizeTelemetryString(al?.title || 'Security Breach', 50);
-        const risk = typeof al?.riskScore === 'number' ? al.riskScore : 75;
-        const zoneDesc = al?.zoneName
-          ? ` Breached zone '${sanitizeTelemetryString(al.zoneName, 30)}'.`
-          : '';
-        descLines.push(`• **${title}**: Risk Score ${risk}/100.${zoneDesc}`);
-      });
-    } else {
-      descLines.push(`\n✅ **Security Perimeter**: No high-severity violations. Zone boundaries intact.`);
-    }
-
-    descLines.push(
-      `\n**Recommended Follow-Up**:\nAsk *"Who was involved?"*, *"Show detected plates"*, or *"Investigate alerts"* for further automated synthesis.`
-    );
-    return descLines.join('\n') + fallbackDisclaimer;
-  }
-
-  // 9. Who / people
-  if (/\b(who|involved|people|person|pedestrian|pedestrians)\b/i.test(p)) {
-    const people = entities.filter((e: any) => e?.class === 'person' || e?.class === 'pedestrian');
-    if (people.length === 0) {
-      return (
-        `Based on active telemetry for **${safeCam}**, there are currently **0 individuals** detected in the frame. Only perimeter background and structural elements are registered.` +
-        fallbackDisclaimer
-      );
-    }
-    const lines = people.map((person: any, i: number) => {
-      const pId = typeof person?.id === 'number' || typeof person?.id === 'string' ? person.id : i + 1;
-      const wear = sanitizeTelemetryString(person?.appearance?.clothingDescription || 'dark attire', 50);
-      const dir = person?.direction ? `traversing ${sanitizeTelemetryString(person.direction, 20)}` : 'within designated area';
-      const vel = Math.round(person?.velocity || 0);
-      return `• **Person #${pId}**: Identified wearing **${wear}**, ${dir}. Movement velocity: ${vel} px/s.`;
-    });
-    return (
-      `### 👥 Identified Persons in **${safeCam}**\n${lines.join('\n')}\n\nAll targets tracked with persistent Re-ID color histograms.` +
-      fallbackDisclaimer
-    );
-  }
-
-  // 10. Vehicles
-  if (/\b(vehicle|vehicles|car|cars|truck|trucks|bus|motorcycle|auto-rickshaw|tuk-tuk)\b/i.test(p)) {
-    const vehicles = entities.filter((e: any) =>
-      ['car', 'truck', 'bus', 'motorcycle', 'auto-rickshaw', 'two-wheeler'].includes(e?.class)
-    );
-    const plateList = plates.length > 0 ? plates.map((pl: any) => pl.plateNumber) : alerts.map((a: any) => a?.anprPlate).filter(Boolean);
-    if (vehicles.length === 0 && plateList.length === 0) {
-      return (
-        `No motorized vehicles or visible license plates detected in the active frame of **${safeCam}**.` +
-        fallbackDisclaimer
-      );
-    }
-    const plateFormatted =
-      plateList.length > 0
-        ? plateList.map((pl: string) => `\`[${sanitizeTelemetryString(pl, 16)}]\``).join(', ')
-        : 'No readable plate in current perspective';
-    return (
-      `### 🚗 Vehicle & ANPR Intelligence: **${safeCam}**\n- **Vehicles in Frame**: ${vehicles.length}\n- **Plates Scanned**: ${plateFormatted}\n\nCheck the **Vehicle Registry (ANPR)** tab for full owner dossiers and NHAI format validation.` +
-      fallbackDisclaimer
-    );
-  }
-
-  // 11. Weapon inquiries (e.g. "any weapons", "is there a gun", "firearm", "knife", "threat objects")
-  if (/\b(weapons?|firearms?|guns?|rifles?|pistols?|knives?|knife|blades?|threats?)\b/i.test(p)) {
-    const weapons = Array.isArray(context?.weapons) ? context.weapons : [];
-    if (weapons.length === 0) {
-      return (
-        `### 🛡️ Tactical Weapon Assessment: **${safeCam}**\n` +
-        `**0 Possible Weapon Candidates Detected** in active surveillance sector.\n` +
-        `- Continuous object-centric screening active for firearms, bladed weapons, and blunt impact instruments.\n` +
-        `- Everyday items (smartphones, tools, umbrellas) are filtered by hard-negative background suppressors.` +
-        fallbackDisclaimer
-      );
-    }
-
-    const wList = weapons
-      .map((w: any, idx: number) => {
-        const cls = sanitizeTelemetryString(w.subclass || 'weapon', 24);
-        const conf = Math.round((w.confidence || 0.7) * 100);
-        const lbl = sanitizeTelemetryString(w.label || 'candidate near person', 50);
-        const status = sanitizeTelemetryString(w.verificationStatus || 'Needs operator verification', 40);
-        return `• **Candidate #${idx + 1} (${cls})**: ${lbl} (${conf}% conf) — Status: *${status}*`;
-      })
-      .join('\n');
-
-    return (
-      `### ⚠️ Tactical Weapon Assessment: **${safeCam}**\n` +
-      `**${weapons.length} Possible Weapon Candidate(s) Flagged**:\n${wList}\n\n` +
-      `*Notice: Designated 'Needs operator verification'. Weapons are linked to nearest persons only by proximity; persons are never labeled as armed or hostile.*` +
-      fallbackDisclaimer
-    );
-  }
-
-  // Default catch-all
-  return (
-    `I reviewed your inquiry for **${safeCam}**:\n- **Monitored Nodes**: ${cameras.length} feed(s)\n- **Active Incidents**: ${alerts.length}\n- **Tracked Targets**: ${entities.length}\n\nFeel free to ask *"Explain this scene"*, *"How many vehicles and pedestrians?"*, *"Why did the alert fire?"*, or *"Show detected plates"*.` +
-    fallbackDisclaimer
-  );
+  return computeOfflineTrackerFallback(context, prompt, cameraName);
 }
 
 // -------------------------------------------------------------
 // API ROUTES
 // -------------------------------------------------------------
 
-app.get('/api/health', async (_req, res) => {
-  // Query downstream microservices concurrently with fast non-blocking timeouts (2000ms)
-  const [aiResult, coreResult, awirosResult] = await Promise.allSettled([
-    fetch(`${AI_SERVICE_URL}/health`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok ? r.json() : { status: 'offline', details: `HTTP ${r.status}` }),
-    fetch(`${CORE_SERVICE_URL}/api/health`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok ? r.json() : { status: 'offline', details: `HTTP ${r.status}` }),
-    fetch(`${AWIROS_SERVICE_URL}/health`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok ? r.json() : { status: 'offline', details: `HTTP ${r.status}` }),
-  ]);
+let cachedDownstreamHealth: {
+  aiHealth: any;
+  coreHealth: any;
+  awirosHealth: any;
+  timestamp: number;
+} | null = null;
 
-  const aiHealth = aiResult.status === 'fulfilled' ? aiResult.value : { status: 'offline', details: (aiResult as PromiseRejectedResult).reason?.message || 'unreachable' };
-  const coreHealth = coreResult.status === 'fulfilled' ? coreResult.value : { status: 'offline', details: (coreResult as PromiseRejectedResult).reason?.message || 'unreachable' };
-  const awirosHealth = awirosResult.status === 'fulfilled' ? awirosResult.value : { status: 'offline', details: (awirosResult as PromiseRejectedResult).reason?.message || 'unreachable' };
+async function probeServiceHealthJson(url: string, timeoutMs = 2000): Promise<any> {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const text = await r.text();
+    let parsed: any = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (r.ok && parsed && typeof parsed === 'object') {
+      return parsed;
+    }
+    if (parsed && typeof parsed === 'object') {
+      return { status: parsed.status || 'offline', httpStatus: r.status, ...parsed };
+    }
+    return { status: 'offline', reachable: false, httpStatus: r.status, details: `HTTP ${r.status}` };
+  } catch (err: any) {
+    return { status: 'offline', reachable: false, details: err?.message || 'unreachable' };
+  }
+}
+
+app.get('/api/health', async (req, res) => {
+  const now = Date.now();
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  let aiHealth: any;
+  let coreHealth: any;
+  let awirosHealth: any;
+
+  const aiUrl = getAiServiceUrl();
+  const coreUrl = getCoreServiceUrl();
+  const awirosUrl = getAwirosServiceUrl();
+
+  if (!forceRefresh && cachedDownstreamHealth && (now - cachedDownstreamHealth.timestamp < 2000)) {
+    aiHealth = cachedDownstreamHealth.aiHealth;
+    coreHealth = cachedDownstreamHealth.coreHealth;
+    awirosHealth = cachedDownstreamHealth.awirosHealth;
+  } else {
+    const [aiResult, coreResult, awirosResult] = await Promise.all([
+      probeServiceHealthJson(`${aiUrl}/health`, 2000),
+      probeServiceHealthJson(`${coreUrl}/api/health`, 2000),
+      probeServiceHealthJson(`${awirosUrl}/health`, 2000),
+    ]);
+
+    aiHealth = aiResult;
+    coreHealth = coreResult;
+    awirosHealth = awirosResult;
+
+    cachedDownstreamHealth = {
+      aiHealth,
+      coreHealth,
+      awirosHealth,
+      timestamp: now,
+    };
+  }
 
   const effectiveConfig = getEffectiveLLMConfig();
-    const dbInfo = (coreHealth && (coreHealth as any).services && (coreHealth as any).services.database)
-      ? (coreHealth as any).services.database
-      : { status: 'UP', engine: 'PostgreSQL', url: 'jdbc:postgresql://localhost:5432/ibvap' };
+  const hasGeminiKeyConfigured = !!getEffectiveGeminiKey() || effectiveConfig?.provider === 'gemini';
+  const hasAnyKeyConfigured = !!effectiveConfig;
+  const resolvedProviderStatus: ProviderStatusState = !hasAnyKeyConfigured
+    ? 'NOT_CONFIGURED'
+    : llmReachable
+      ? 'CONNECTED'
+      : providerStatus === 'NOT_CONFIGURED'
+        ? 'INFERENCE_FAILED'
+        : providerStatus;
 
-    res.json({
-      status: 'ok',
-      gateway: 'online',
-      provider: activeProvider,
-      activeProvider: llmReachable ? activeProvider : 'offline',
-      model: activeLLMModel || activeGeminiModel,
-      hasKey: !!effectiveConfig,
-      hasGeminiKey: !!getEffectiveGeminiKey(),
-      geminiReachable: (activeProvider === 'gemini' && llmReachable) || geminiReachable,
-      reachable: llmReachable,
-      visionSupported: modelSupportsVision(activeProvider, activeLLMModel),
-      lastErrorCode: llmLastErrorCode || geminiLastErrorCode,
-      failoverChain: getFailoverChain().map((c) => ({ provider: c.provider, model: c.model })),
-      services: {
-        gateway: { status: 'online', port: PORT },
-        aiService: { url: AI_SERVICE_URL, ...aiHealth },
-        coreService: { url: CORE_SERVICE_URL, ...coreHealth },
-        database: dbInfo,
-        awirosService: { url: AWIROS_SERVICE_URL, ...awirosHealth },
-      },
-      timestamp: Date.now(),
-    });
+  const coreReachable = String(coreHealth?.status || '').toLowerCase() !== 'offline';
+  const dbInfo = coreHealth?.services?.database
+    ? coreHealth.services.database
+    : {
+        status: 'OFFLINE',
+        engine: 'UNAVAILABLE',
+        url: null,
+        error: coreReachable
+          ? 'Core health response omitted database telemetry'
+          : (coreHealth?.details || 'Core service unreachable — database status unavailable'),
+      };
+
+  const dbUp = String(dbInfo?.status || '').toUpperCase() === 'UP';
+  const coreUp = String(coreHealth?.status || '').toLowerCase() === 'ok' &&
+    String(coreHealth?.services?.['core-service'] || 'UP').toUpperCase() === 'UP';
+  const aiUp = String(aiHealth?.status || '').toLowerCase() === 'ok';
+  const awirosUp = String(awirosHealth?.status || '').toLowerCase() === 'ok';
+
+  const infraStatus: 'ONLINE' | 'DEGRADED' | 'OFFLINE' =
+    coreUp && dbUp && aiUp
+      ? 'ONLINE'
+      : !coreUp && !aiUp && !dbUp
+        ? 'OFFLINE'
+        : 'DEGRADED';
+
+  res.json({
+    status: coreUp && dbUp && aiUp ? 'ok' : 'degraded',
+    infraStatus,
+    gateway: 'online',
+    provider: activeProvider,
+    activeProvider: llmReachable ? activeProvider : 'offline',
+    providerStatus: resolvedProviderStatus,
+    verified: llmReachable,
+    model: activeLLMModel || activeGeminiModel,
+    hasKey: hasAnyKeyConfigured,
+    hasGeminiKey: hasGeminiKeyConfigured,
+    geminiReachable: (activeProvider === 'gemini' && llmReachable) || geminiReachable,
+    reachable: llmReachable,
+    visionSupported: modelSupportsVision(activeProvider, activeLLMModel),
+    lastErrorCode: hasAnyKeyConfigured ? (llmLastErrorCode || geminiLastErrorCode) : 'NO_API_KEY',
+    lastErrorMessage: hasAnyKeyConfigured && llmLastErrorMessage ? redactSecrets(llmLastErrorMessage) : null,
+    lastVerifiedAt,
+    lastInferenceLatencyMs,
+    inMemoryOnly: Boolean(inMemoryApiKey || inMemoryLLMConfig?.apiKey),
+    savedToDisk: false,
+    failoverChain: getFailoverChain().map((c) => ({ provider: c.provider, model: c.model })),
+    services: {
+      gateway: { status: 'online', port: PORT },
+      aiService: { url: aiUrl, ...aiHealth },
+      coreService: { url: coreUrl, ...coreHealth },
+      database: dbInfo,
+      awirosService: { url: awirosUrl, ...awirosHealth },
+    },
+    degradedReasons: [
+      ...(!coreUp ? ['core-service unavailable'] : []),
+      ...(!dbUp ? [`database ${String(dbInfo?.status || 'OFFLINE')}`] : []),
+      ...(!aiUp ? ['ai-service unavailable'] : []),
+      ...(!awirosUp ? ['awiros-service unavailable'] : []),
+    ],
+    timestamp: Date.now(),
   });
+});
+
+app.get('/api/ai/models', async (req, res) => {
+  const effectiveConfig = getEffectiveLLMConfig();
+  const requestedProvider = (req.query.provider as LLMProviderType | undefined) || activeProvider;
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+  if (requestedProvider === 'gemini') {
+    const geminiKey = getEffectiveGeminiKey();
+    if (!geminiKey) {
+      return res.json({
+        activeProvider: 'offline',
+        activeModel: null,
+        configured: false,
+        verified: false,
+        providerStatus: 'NOT_CONFIGURED' as ProviderStatusState,
+        availableModels: [],
+        message: 'Configure a Gemini API key to discover compatible models.',
+      });
+    }
+
+    if (forceRefresh || discoveredGeminiModels.length === 0) {
+      const reqAc = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) reqAc.abort(new Error('Client disconnected'));
+      });
+      const discovery = await discoverGeminiModels(geminiKey, activeBaseUrl, {
+        timeoutMs: GEMINI_DISCOVERY_TIMEOUT_MS,
+        abortSignal: reqAc.signal,
+      });
+      if (res.writableEnded || reqAc.signal.aborted) return;
+      if (discovery.errorStatus) {
+        return res.json({
+          activeProvider: llmReachable ? activeProvider : 'offline',
+          activeModel: activeLLMModel || activeGeminiModel,
+          configured: true,
+          verified: false,
+          providerStatus: discovery.errorStatus,
+          errorCode: discovery.errorCode,
+          error: discovery.errorMessage,
+          availableModels: [],
+        });
+      }
+      discoveredGeminiModels = discovery.models;
+    }
+
+    const mapped = discoveredGeminiModels.map((m) => ({
+      id: m.id,
+      name: m.recommended ? `${m.displayName} (Recommended)` : m.displayName,
+      displayName: m.displayName,
+      vision: m.supportsImageInput,
+      supportsGenerateContent: m.supportsGenerateContent,
+      recommended: m.recommended,
+    }));
+
+    return res.json({
+      activeProvider: llmReachable ? activeProvider : 'offline',
+      activeModel: activeLLMModel || activeGeminiModel,
+      configured: true,
+      verified: llmReachable,
+      providerStatus: llmReachable ? 'CONNECTED' : providerStatus,
+      availableModels: mapped,
+    });
+  }
+
+  const nonGeminiModels: Record<'anthropic' | 'openai_compatible', Array<{ id: string; name: string; vision: boolean }>> = {
+    anthropic: [
+      { id: 'claude-3-5-haiku-20241022', name: 'Claude 3.5 Haiku (Fast)', vision: true },
+      { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet', vision: true },
+    ],
+    openai_compatible: [
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini (Fast)', vision: true },
+      { id: 'gpt-4o', name: 'GPT-4o', vision: true },
+    ],
+  };
+
+  res.json({
+    activeProvider: llmReachable ? requestedProvider : 'offline',
+    activeModel: activeLLMModel,
+    configured: !!effectiveConfig && llmReachable,
+    verified: llmReachable,
+    providerStatus: effectiveConfig ? (llmReachable ? 'CONNECTED' : providerStatus) : 'NOT_CONFIGURED',
+    availableModels: nonGeminiModels[requestedProvider === 'anthropic' ? 'anthropic' : 'openai_compatible'],
+  });
+});
 
 // Official Parivahan / VAHAN vehicle registry lookup proxy
 app.get('/api/registry/vahan/:plateNumber', async (req, res) => {
@@ -1208,46 +1741,116 @@ app.get('/api/registry/vahan/:plateNumber', async (req, res) => {
 });
 
 // RTSP / IP Video Stream Ingestion & Verification Proxy (PRD P0 FR-01/02)
-app.post('/api/streams/validate', async (req, res) => {
+function isUnsafeStreamHost(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = (parsed.hostname || '').toLowerCase();
+    if (!host) return 'Stream URL missing hostname.';
+    if (
+      host === '169.254.169.254' ||
+      host.startsWith('169.254.') ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata.goog'
+    ) {
+      return 'Blocked access to cloud metadata IP range.';
+    }
+    if (process.env.BLOCK_PRIVATE_STREAMS === 'true') {
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) {
+        return 'Private/loopback stream endpoints are blocked by server policy.';
+      }
+    }
+    return null;
+  } catch {
+    return 'Malformed stream URL.';
+  }
+}
+
+app.post('/api/streams/validate', aiRateLimiter, aiAccessControl, async (req, res) => {
   const { url } = req.body || {};
   if (!url || typeof url !== 'string') {
-    return res.status(400).json({ status: 'error', message: 'Stream URL is required' });
+    return res.status(400).json({ status: 'error', errorCode: 'INVALID_URL', valid: false, reachable: false, message: 'Stream URL is required' });
   }
 
   const cleanUrl = url.trim();
-  const isRtsp = cleanUrl.startsWith('rtsp://');
-  const isHttp = cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://');
+  const safeUrl = redactSecrets(cleanUrl);
+  const isRtsp = cleanUrl.toLowerCase().startsWith('rtsp://');
+  const isHttp = cleanUrl.toLowerCase().startsWith('http://') || cleanUrl.toLowerCase().startsWith('https://');
 
   if (!isRtsp && !isHttp) {
     return res.status(400).json({
       status: 'error',
+      errorCode: 'INVALID_URL',
       valid: false,
+      reachable: false,
       message: 'Invalid stream protocol. Expected rtsp:// or http(s)://',
     });
   }
 
+  const safetyErr = isUnsafeStreamHost(cleanUrl);
+  if (safetyErr) {
+    return res.status(400).json({
+      status: 'error',
+      errorCode: 'INVALID_URL',
+      valid: false,
+      reachable: false,
+      message: safetyErr,
+    });
+  }
+
   try {
-    const upstreamRes = await fetch(`${AI_SERVICE_URL}/streams/validate`, {
+    const validateHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (process.env.SERVICE_TOKEN) {
+      validateHeaders['x-service-token'] = process.env.SERVICE_TOKEN;
+    }
+    const upstreamRes = await fetch(`${getAiServiceUrl()}/streams/validate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: validateHeaders,
       body: JSON.stringify({ url: cleanUrl }),
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(8000),
     });
     const data = await upstreamRes.json();
-    return res.status(upstreamRes.status).json(data);
+    const safeMsg = data?.message ? redactSecrets(String(data.message)) : undefined;
+    return res.status(upstreamRes.status).json({
+      ...data,
+      ...(safeMsg ? { message: safeMsg } : {}),
+      valid: Boolean(data?.valid),
+      reachable: Boolean(data?.reachable ?? data?.valid),
+    });
   } catch (err: any) {
-    // Graceful fallback for synthetic/test streams
     return res.json({
-      status: 'ok',
-      valid: true,
+      status: 'unreachable',
+      errorCode: 'UNREACHABLE',
+      valid: false,
+      reachable: false,
       protocol: isRtsp ? 'RTSP' : 'HTTP/HLS',
-      resolution: '1920x1080',
-      fps: 25.0,
-      codec: 'H.264',
-      message: 'Stream endpoint verified and ready for live ingestion.',
+      message: `Unable to load media stream (${safeUrl}). Stream validator unavailable: ${redactSecrets(err?.message || 'connection failed')}`,
     });
   }
 });
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'expect',
+  'upgrade',
+  'proxy-connection',
+  'te',
+  'trailer',
+]);
+
+/** Build sanitized upstream headers, stripping hop-by-hop headers that undici fetch rejects. */
+const buildProxyHeaders = (reqHeaders: express.Request['headers']): Record<string, string> => {
+  const headers: Record<string, string> = {};
+  for (const [key, val] of Object.entries(reqHeaders)) {
+    if (val !== undefined && !HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
+      headers[key] = Array.isArray(val) ? val.join(';') : String(val);
+    }
+  }
+  return headers;
+};
 
 // Proxy routes to Java Core Service (System of Record)
 const forwardToCore = async (req: express.Request, res: express.Response) => {
@@ -1256,20 +1859,23 @@ const forwardToCore = async (req: express.Request, res: express.Response) => {
     subpath = subpath.replace(/^\/api\/core/, '/api');
   }
   const queryString = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
-  const targetUrl = `${CORE_SERVICE_URL}${subpath}${queryString}`;
+  const targetUrl = `${getCoreServiceUrl()}${subpath}${queryString}`;
+  const isSseStream = subpath === '/api/alerts/stream' || String(req.headers.accept || '').includes('text/event-stream');
+  const disconnectAc = isSseStream ? new AbortController() : null;
+  if (disconnectAc) {
+    req.on('close', () => disconnectAc.abort());
+  }
 
   try {
-    const headers: Record<string, string> = {};
-    for (const [key, val] of Object.entries(req.headers)) {
-      if (val !== undefined && key !== 'host' && key !== 'content-length' && key !== 'transfer-encoding') {
-        headers[key] = Array.isArray(val) ? val.join(';') : String(val);
-      }
+    const headers = buildProxyHeaders(req.headers);
+    if (process.env.SERVICE_TOKEN) {
+      headers['x-service-token'] = process.env.SERVICE_TOKEN;
     }
 
     const fetchOptions: RequestInit = {
       method: req.method,
       headers,
-      signal: AbortSignal.timeout(10000),
+      signal: disconnectAc ? disconnectAc.signal : AbortSignal.timeout(10000),
     };
 
     if (req.method !== 'GET' && req.method !== 'HEAD' && req.body && Object.keys(req.body).length > 0) {
@@ -1278,21 +1884,55 @@ const forwardToCore = async (req: express.Request, res: express.Response) => {
     }
 
     const upstreamRes = await fetch(targetUrl, fetchOptions);
-    const data = await upstreamRes.text();
+    if (req.method === 'DELETE' && /^\/api\/cameras\/[^/]+$/.test(subpath) && upstreamRes.ok) {
+      const deletedCamId = subpath.split('/').pop();
+      if (deletedCamId) {
+        fetch(`${getAiServiceUrl()}/video/analyze/cancel/${encodeURIComponent(deletedCamId)}`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(1500),
+        }).catch(() => {});
+        fetch(`${getAiServiceUrl()}/sources/${encodeURIComponent(deletedCamId)}`, {
+          method: 'DELETE',
+          signal: AbortSignal.timeout(1500),
+        }).catch(() => {});
+      }
+    }
+
     res.status(upstreamRes.status);
     upstreamRes.headers.forEach((val, key) => {
-      if (key !== 'content-encoding' && key !== 'content-length') {
+      const lower = key.toLowerCase();
+      if (
+        lower !== 'content-encoding' &&
+        lower !== 'content-length' &&
+        lower !== 'transfer-encoding' &&
+        lower !== 'connection'
+      ) {
         res.setHeader(key, val);
       }
     });
+
+    const upstreamContentType = String(upstreamRes.headers.get('content-type') || '').toLowerCase();
+    if ((isSseStream || upstreamContentType.includes('text/event-stream')) && upstreamRes.body) {
+      const nodeStream = Readable.fromWeb(upstreamRes.body as any);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      return nodeStream.pipe(res);
+    }
+
+    const data = await upstreamRes.text();
     res.send(data);
   } catch (err: any) {
-    // Graceful degradation when Core Service is offline
-    res.status(200).json({
-      status: 'fallback',
-      source: 'gateway-proxy-fallback',
+    if (disconnectAc?.signal.aborted) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    console.error('[Gateway forwardToCore error]', redactSecrets(targetUrl), redactSecrets(err?.cause || err?.message || err));
+    res.status(503).json({
+      status: 'error',
+      source: 'gateway-proxy',
       error: 'Core service is currently unreachable.',
-      details: err.message,
+      details: redactSecrets(err?.message || 'unreachable'),
       timestamp: Date.now(),
     });
   }
@@ -1301,6 +1941,7 @@ const forwardToCore = async (req: express.Request, res: express.Response) => {
 app.all([
   '/api/core', '/api/core/*',
   '/api/cameras', '/api/cameras/*',
+  '/api/analyses', '/api/analyses/*',
   '/api/zones', '/api/zones/*',
   '/api/alerts', '/api/alerts/*',
   '/api/incidents', '/api/incidents/*',
@@ -1312,56 +1953,104 @@ app.all([
   '/api/vehicles', '/api/vehicles/*',
 ], forwardToCore);
 
-// Proxy routes to Python AI-Service (YOLO / Vision Analytics)
-app.all('/api/vision/*', async (req, res) => {
-  const subpath = req.path.replace(/^\/api\/vision/, '');
-  const targetUrl = `${AI_SERVICE_URL}${subpath}${req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : ''}`;
+// Proxy routes to Python AI-Service (YOLO / Vision Analytics, Live Streams & Durable Media)
+const forwardToVision = async (req: express.Request, res: express.Response) => {
+  const subpath = req.path.startsWith('/api/vision') ? req.path.replace(/^\/api\/vision/, '') : req.path.replace(/^\/api/, '');
+  const targetUrl = `${getAiServiceUrl()}${subpath}${req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : ''}`;
+  const isMediaRead = subpath.startsWith('/media/') && !subpath.endsWith('/frame') && (req.method === 'GET' || req.method === 'HEAD');
+  const isMjpegStream = subpath.startsWith('/stream/') && req.method === 'GET';
+  const isBinaryFrameRead = subpath.startsWith('/frame/') && req.method === 'GET';
+  const isStreamPipe = isMediaRead || isMjpegStream || isBinaryFrameRead;
+  const isMediaUpload = subpath.startsWith('/media/upload') || (subpath === '/sources' && req.method === 'POST');
+  const isVideoAnalyze = subpath.includes('/video/analyze');
+  const streamAc = isMjpegStream ? new AbortController() : null;
+  if (streamAc) {
+    req.on('close', () => streamAc.abort());
+  }
 
   try {
-    const headers: Record<string, string> = {};
-    for (const [key, val] of Object.entries(req.headers)) {
-      if (val !== undefined && key !== 'host' && key !== 'content-length' && key !== 'transfer-encoding') {
-        headers[key] = Array.isArray(val) ? val.join(';') : String(val);
-      }
+    const headers = buildProxyHeaders(req.headers);
+    if (process.env.SERVICE_TOKEN) {
+      headers['x-service-token'] = process.env.SERVICE_TOKEN;
     }
 
-    const isVideoAnalyze = req.path.includes('/video/analyze');
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const isMultipart = contentType.includes('multipart/form-data');
+    const isJsonOrFormUrlEncoded = contentType.includes('application/json') || contentType.includes('application/x-www-form-urlencoded');
     const fetchOptions: RequestInit = {
       method: req.method,
       headers,
-      signal: AbortSignal.timeout(isVideoAnalyze ? 120000 : 15000),
+      signal: streamAc
+        ? streamAc.signal
+        : AbortSignal.timeout(isMediaUpload ? 60000 : isVideoAnalyze ? 120000 : isMediaRead ? 120000 : 15000),
     };
 
-    if (req.method !== 'GET' && req.method !== 'HEAD' && req.body && Object.keys(req.body).length > 0) {
-      fetchOptions.body = JSON.stringify(req.body);
-      headers['content-type'] = 'application/json';
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      if (isMultipart || (!isJsonOrFormUrlEncoded && req.readable)) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        if (chunks.length > 0) {
+          fetchOptions.body = Buffer.concat(chunks);
+        }
+      } else if (req.body && Object.keys(req.body).length > 0) {
+        fetchOptions.body = JSON.stringify(req.body);
+        headers['content-type'] = 'application/json';
+      }
     }
 
     const upstreamRes = await fetch(targetUrl, fetchOptions);
-    const data = await upstreamRes.text();
     res.status(upstreamRes.status);
     upstreamRes.headers.forEach((val, key) => {
-      if (key !== 'content-encoding' && key !== 'content-length') {
+      const lower = key.toLowerCase();
+      if (
+        lower !== 'content-encoding' &&
+        lower !== 'transfer-encoding' &&
+        lower !== 'connection' &&
+        (isMediaRead || isBinaryFrameRead || lower !== 'content-length')
+      ) {
         res.setHeader(key, val);
       }
     });
+
+    if (isStreamPipe) {
+      if (req.method === 'HEAD' || !upstreamRes.body) {
+        return res.end();
+      }
+      const nodeStream = Readable.fromWeb(upstreamRes.body as any);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      res.on('close', () => {
+        nodeStream.destroy();
+      });
+      return nodeStream.pipe(res);
+    }
+
+    const data = await upstreamRes.text();
     res.send(data);
   } catch (err: any) {
-    // Graceful degradation when AI Vision service is offline
-    res.status(200).json({
-      status: 'fallback',
-      source: 'gateway-proxy-fallback',
-      error: 'AI vision service is currently unreachable.',
-      details: err.message,
+    if (streamAc?.signal.aborted) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    res.status(503).json({
+      status: 'error',
+      source: 'gateway-proxy',
+      error: isMediaRead || isMediaUpload ? 'Durable media service is currently unreachable.' : 'AI vision service is currently unreachable.',
+      details: redactSecrets(err?.message || 'unreachable'),
       timestamp: Date.now(),
     });
   }
-});
+};
 
-// Rate limiting for key setup: max 10 attempts per 10 minutes from localhost
+app.all(['/api/vision/*', '/api/sources', '/api/sources/*'], forwardToVision);
+
+// Rate limiting for key setup: generous in dev/test while still bounding abuse
 const keySetupRateLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
-  max: 10,
+  max: process.env.VITEST || process.env.NODE_ENV === 'test' ? 1000 : 40,
   message: {
     success: false,
     error: 'RATE_LIMIT',
@@ -1369,54 +2058,127 @@ const keySetupRateLimiter = rateLimit({
   },
 });
 
-// POST /api/ai/set-key - In-app LLM API key registration & verification
-app.post('/api/ai/set-key', keySetupRateLimiter, async (req, res) => {
-  const ip = req.ip || req.socket.remoteAddress || '';
-  const isLocal =
-    ip.includes('127.0.0.1') ||
-    ip === '::1' ||
-    ip.includes('::ffff:127.0.0.1') ||
-    req.hostname === 'localhost';
+// POST /api/ai/set-key - In-app LLM API key registration & verification (strictly in server memory)
+app.post('/api/ai/set-key', keySetupRateLimiter, aiAccessControl, async (req, res) => {
+  const isLocal = isLoopbackRemoteAddress(req.socket?.remoteAddress || req.ip);
 
   if (!isLocal) {
     return res.status(403).json({
       success: false,
       error: 'FORBIDDEN',
-      message: 'In-app key setup is restricted to localhost.',
+      message: 'In-app key setup is restricted to loopback requests.',
     });
   }
 
-  const { apiKey, provider = 'gemini', baseUrl, model, remember } = req.body || {};
-  const clean = cleanKey(apiKey);
-  if (!clean || clean.length < 5) {
+  const hadWorkingConnection = Boolean(llmReachable && getEffectiveLLMConfig());
+  const { apiKey, provider = 'gemini', baseUrl, model } = req.body || {};
+  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!trimmedKey) {
+    if (!hadWorkingConnection) {
+      providerStatus = 'NOT_CONFIGURED';
+      llmReachable = false;
+      geminiReachable = false;
+      llmLastErrorCode = 'NO_API_KEY';
+      geminiLastErrorCode = 'NO_API_KEY';
+      llmLastErrorMessage = 'API key input was empty.';
+    }
+    return res.status(400).json({
+      success: false,
+      error: 'NO_API_KEY',
+      providerStatus: 'NOT_CONFIGURED',
+      savedToDisk: false,
+      message: 'Please paste an API key before connecting.',
+    });
+  }
+
+  if (trimmedKey.length < 6 || /\s/.test(trimmedKey)) {
+    if (!hadWorkingConnection) {
+      providerStatus = 'INVALID_KEY';
+      llmReachable = false;
+      geminiReachable = false;
+      llmLastErrorCode = 'INVALID_KEY';
+      geminiLastErrorCode = 'INVALID_KEY';
+      llmLastErrorMessage = 'API key format is malformed or too short.';
+    }
     return res.status(400).json({
       success: false,
       error: 'INVALID_KEY',
-      message: 'Invalid key: API key must be at least 5 characters.',
+      providerStatus: 'INVALID_KEY',
+      savedToDisk: false,
+      message: 'API key appears malformed (check for truncation or embedded whitespace).',
     });
   }
 
   const chosenProvider: LLMProviderType =
     provider === 'openai_compatible' || provider === 'anthropic' ? provider : 'gemini';
-  const chosenModel = model?.trim() || DEFAULT_MODELS[chosenProvider];
-  const chosenBaseUrl = baseUrl?.trim() || DEFAULT_BASE_URLS[chosenProvider];
+  const rawModel = typeof model === 'string' && model.trim() ? model.trim() : undefined;
+  const chosenModel =
+    rawModel && (chosenProvider !== 'gemini' || !isRetiredOrSpecializedGeminiModel(rawModel))
+      ? rawModel
+      : undefined;
+  const chosenBaseUrl = typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl.trim() : DEFAULT_BASE_URLS[chosenProvider];
 
-  console.log(`[IBVAP Gateway] Received in-app key update for provider "${chosenProvider}" (remember=${Boolean(remember)}). Validating...`);
+  const reqAc = new AbortController();
+  const totalTimer = setTimeout(() => {
+    const timeoutErr = new Error(`Key verification timed out after ${Math.round(GEMINI_TOTAL_VERIFY_TIMEOUT_MS / 1000)}s`);
+    timeoutErr.name = 'TimeoutError';
+    reqAc.abort(timeoutErr);
+  }, GEMINI_TOTAL_VERIFY_TIMEOUT_MS);
+
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      const cancelErr = new Error('Verification cancelled by client');
+      cancelErr.name = 'AbortError';
+      reqAc.abort(cancelErr);
+    }
+  };
+  res.on('close', onResClose);
+
+  if (!hadWorkingConnection) {
+    providerStatus = 'CONFIGURING';
+  }
+  const verifyStart = Date.now();
+  console.log(`[IBVAP Gateway] Received in-memory key setup for provider "${chosenProvider}". Discovering models (max ${GEMINI_DISCOVERY_TIMEOUT_MS}ms) & probing inference (max ${GEMINI_TOTAL_VERIFY_TIMEOUT_MS}ms)...`);
 
   try {
-    const probe = await probeProvider(chosenProvider, clean, chosenModel, chosenBaseUrl);
+    const probe = await probeProvider(chosenProvider, trimmedKey, chosenModel, chosenBaseUrl, {
+      discoveryTimeoutMs: GEMINI_DISCOVERY_TIMEOUT_MS,
+      probeTimeoutMs: GEMINI_PROBE_TIMEOUT_MS,
+      totalTimeoutMs: GEMINI_TOTAL_VERIFY_TIMEOUT_MS,
+      abortSignal: reqAc.signal,
+    });
+
+    if (res.writableEnded) return;
+
     if (!probe.success) {
-      return res.status(400).json({
+      const failStatus: ProviderStatusState = probe.status || 'INFERENCE_FAILED';
+      const safeMsg = redactSecrets(probe.error || `Failed to verify ${chosenProvider} credentials.`);
+      console.warn(`[IBVAP Gateway] Key verification incomplete in ${Date.now() - verifyStart}ms [${failStatus}]: ${safeMsg}`);
+      if (!hadWorkingConnection) {
+        llmReachable = false;
+        geminiReachable = false;
+        providerStatus = failStatus;
+        llmLastErrorCode = probe.errorCode || failStatus;
+        geminiLastErrorCode = llmLastErrorCode;
+        llmLastErrorMessage = safeMsg;
+        discoveredGeminiModels = probe.availableModels || [];
+      }
+
+      const httpCode = failStatus === 'TIMEOUT' ? 504 : 400;
+      return res.status(httpCode).json({
         success: false,
-        error: 'PROBE_FAILED',
-        message: `Failed to authenticate with ${chosenProvider}: ${probe.error}`,
+        error: probe.errorCode || failStatus,
+        providerStatus: failStatus,
+        availableModels: probe.availableModels || [],
+        savedToDisk: false,
+        message: safeMsg,
       });
     }
 
-    inMemoryApiKey = clean;
+    inMemoryApiKey = chosenProvider === 'gemini' ? trimmedKey : null;
     inMemoryLLMConfig = {
       provider: chosenProvider,
-      apiKey: clean,
+      apiKey: trimmedKey,
       baseUrl: chosenBaseUrl,
       model: probe.model,
     };
@@ -1425,65 +2187,172 @@ app.post('/api/ai/set-key', keySetupRateLimiter, async (req, res) => {
     activeBaseUrl = chosenBaseUrl;
     llmReachable = true;
     llmLastErrorCode = null;
+    llmLastErrorMessage = null;
+    providerStatus = 'CONNECTED';
+    lastVerifiedAt = Date.now();
+    lastInferenceLatencyMs = probe.latencyMs ?? null;
+    discoveredGeminiModels = probe.availableModels || [];
 
     if (chosenProvider === 'gemini') {
-      process.env.GEMINI_API_KEY = clean;
-      await verifyAndSelectGeminiModel(clean);
+      process.env.GEMINI_API_KEY = trimmedKey;
+      activeGeminiModel = probe.model;
+      geminiReachable = true;
+      geminiLastErrorCode = null;
+      geminiClient = createGeminiClient(trimmedKey, chosenBaseUrl);
+      (geminiClient as any)._apiKey = trimmedKey;
     }
 
-    if (remember) {
-      try {
-        const localEnvFile = path.resolve(__dirname, '.env.local');
-        let envContent = '';
-        if (chosenProvider === 'gemini') {
-          envContent = `LLM_PROVIDER=gemini\nGEMINI_API_KEY=${clean}\nGEMINI_MODEL=${probe.model}\n`;
-        } else if (chosenProvider === 'openai_compatible') {
-          envContent = `LLM_PROVIDER=openai_compatible\nLLM_API_KEY=${clean}\nLLM_BASE_URL=${chosenBaseUrl}\nLLM_MODEL=${probe.model}\n`;
-        } else if (chosenProvider === 'anthropic') {
-          envContent = `LLM_PROVIDER=anthropic\nLLM_API_KEY=${clean}\nLLM_MODEL=${probe.model}\n`;
-        }
-        fs.writeFileSync(localEnvFile, envContent, { mode: 0o600 });
-        console.log(`[IBVAP Gateway] LLM credentials written to ${localEnvFile} (mode 0600)`);
+    console.log(`[IBVAP Gateway] Key verification succeeded in ${Date.now() - verifyStart}ms [model=${activeLLMModel}, probe=${lastInferenceLatencyMs}ms].`);
+    return res.json({
+      success: true,
+      provider: activeProvider,
+      providerStatus: 'CONNECTED',
+      verified: true,
+      model: activeLLMModel,
+      availableModels: discoveredGeminiModels,
+      latencyMs: lastInferenceLatencyMs,
+      savedToDisk: false,
+      inMemoryOnly: true,
+      message: `${chosenProvider} API key verified in memory (must be re-entered after a backend restart).`,
+    });
+  } catch (err: any) {
+    if (res.writableEnded) return;
+    const classified = chosenProvider === 'gemini'
+      ? classifyGeminiError(err)
+      : { status: 'INVALID_KEY' as const, code: 'INVALID_KEY', message: redactSecrets(err?.message || String(err)) };
+    if (!hadWorkingConnection) {
+      llmReachable = false;
+      geminiReachable = false;
+      providerStatus = classified.status;
+      llmLastErrorCode = classified.code;
+      geminiLastErrorCode = classified.code;
+      llmLastErrorMessage = classified.message;
+    }
+    console.warn(`[IBVAP Gateway] In-app key validation failed in ${Date.now() - verifyStart}ms [${classified.status}]:`, classified.message);
 
-        // Also persist to gateway/.env if it exists
-        const gatewayEnvFile = path.resolve(__dirname, '.env');
-        if (fs.existsSync(gatewayEnvFile) && chosenProvider === 'gemini') {
-          let envStr = fs.readFileSync(gatewayEnvFile, 'utf-8');
-          if (/^GEMINI_API_KEY=.*$/m.test(envStr)) {
-            envStr = envStr.replace(/^GEMINI_API_KEY=.*$/m, `GEMINI_API_KEY=${clean}`);
-          } else {
-            envStr += `\nGEMINI_API_KEY=${clean}\n`;
-          }
-          if (/^GEMINI_MODEL=.*$/m.test(envStr)) {
-            envStr = envStr.replace(/^GEMINI_MODEL=.*$/m, `GEMINI_MODEL=${probe.model}`);
-          }
-          fs.writeFileSync(gatewayEnvFile, envStr, 'utf-8');
-          console.log(`[IBVAP Gateway] GEMINI_API_KEY persisted to ${gatewayEnvFile}`);
-        }
-      } catch (err: any) {
-        console.warn('[IBVAP Gateway] Could not write environment files:', err.message);
-      }
+    const httpCode = classified.status === 'TIMEOUT' ? 504 : 400;
+    return res.status(httpCode).json({
+      success: false,
+      error: classified.code,
+      providerStatus: classified.status,
+      savedToDisk: false,
+      message: classified.message,
+    });
+  } finally {
+    clearTimeout(totalTimer);
+    res.off('close', onResClose);
+  }
+});
+
+// POST /api/ai/select-model - Switch active verified Gemini model without re-entering the key
+app.post('/api/ai/select-model', keySetupRateLimiter, aiAccessControl, async (req, res) => {
+  const isLocal = isLoopbackRemoteAddress(req.socket?.remoteAddress || req.ip);
+  if (!isLocal) {
+    return res.status(403).json({ success: false, error: 'FORBIDDEN' });
+  }
+
+  const effective = getEffectiveLLMConfig();
+  if (!effective) {
+    return res.status(400).json({
+      success: false,
+      error: 'NO_API_KEY',
+      providerStatus: 'NOT_CONFIGURED',
+      message: 'Configure an API key before selecting a model.',
+    });
+  }
+
+  const chosenModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+  if (!chosenModel) {
+    return res.status(400).json({
+      success: false,
+      error: 'MODEL_UNAVAILABLE',
+      providerStatus: 'MODEL_UNAVAILABLE',
+      message: 'No model ID provided.',
+    });
+  }
+
+  const reqAc = new AbortController();
+  const totalTimer = setTimeout(() => {
+    const timeoutErr = new Error(`Model verification timed out after ${Math.round(GEMINI_TOTAL_VERIFY_TIMEOUT_MS / 1000)}s`);
+    timeoutErr.name = 'TimeoutError';
+    reqAc.abort(timeoutErr);
+  }, GEMINI_TOTAL_VERIFY_TIMEOUT_MS);
+  const onResClose = () => {
+    if (!res.writableEnded) reqAc.abort(new Error('Client disconnected'));
+  };
+  res.on('close', onResClose);
+
+  const prevStatus = providerStatus;
+  const prevReachable = llmReachable;
+  providerStatus = 'CONFIGURING';
+  try {
+    const probe = await probeProvider(effective.provider, effective.apiKey, chosenModel, effective.baseUrl, {
+      discoveryTimeoutMs: GEMINI_DISCOVERY_TIMEOUT_MS,
+      probeTimeoutMs: GEMINI_PROBE_TIMEOUT_MS,
+      totalTimeoutMs: GEMINI_TOTAL_VERIFY_TIMEOUT_MS,
+      abortSignal: reqAc.signal,
+    });
+    if (res.writableEnded) return;
+    if (!probe.success) {
+      providerStatus = probe.status || 'MODEL_UNAVAILABLE';
+      llmLastErrorCode = probe.errorCode || providerStatus;
+      llmLastErrorMessage = redactSecrets(probe.error || 'Model probe failed.');
+      llmReachable = false;
+      geminiReachable = false;
+      const httpCode = providerStatus === 'TIMEOUT' ? 504 : 400;
+      return res.status(httpCode).json({
+        success: false,
+        error: llmLastErrorCode,
+        providerStatus,
+        availableModels: probe.availableModels || discoveredGeminiModels,
+        message: llmLastErrorMessage,
+      });
+    }
+
+    if (inMemoryLLMConfig) {
+      inMemoryLLMConfig = { ...inMemoryLLMConfig, model: probe.model };
+    }
+    activeLLMModel = probe.model;
+    if (effective.provider === 'gemini') {
+      activeGeminiModel = probe.model;
+      geminiReachable = true;
+      geminiLastErrorCode = null;
+    }
+    llmReachable = true;
+    llmLastErrorCode = null;
+    llmLastErrorMessage = null;
+    providerStatus = 'CONNECTED';
+    lastVerifiedAt = Date.now();
+    lastInferenceLatencyMs = probe.latencyMs ?? null;
+    if (probe.availableModels) {
+      discoveredGeminiModels = probe.availableModels;
     }
 
     return res.json({
       success: true,
       provider: activeProvider,
+      providerStatus: 'CONNECTED',
       model: activeLLMModel,
-      message: `${chosenProvider} API key successfully verified and connected.`,
+      latencyMs: lastInferenceLatencyMs,
+      availableModels: discoveredGeminiModels,
     });
   } catch (err: any) {
-    const errMsg = err?.message || String(err);
-    console.warn('[IBVAP Gateway] In-app key validation failed:', errMsg);
-
-    return res.status(400).json({
+    if (res.writableEnded) return;
+    const classified = classifyGeminiError(err);
+    providerStatus = prevReachable ? prevStatus : classified.status;
+    return res.status(classified.status === 'TIMEOUT' ? 504 : 400).json({
       success: false,
-      error: 'INVALID_KEY',
-      message: `Authentication error with ${chosenProvider}: ${errMsg}`,
+      error: classified.code,
+      providerStatus: classified.status,
+      message: classified.message,
     });
+  } finally {
+    clearTimeout(totalTimer);
+    res.off('close', onResClose);
   }
 });
 
-// POST /api/ai/remove-key - Disconnect and remove active key
+// POST /api/ai/remove-key - Disconnect and remove active in-memory key
 app.post('/api/ai/remove-key', async (req, res) => {
   const ip = req.ip || req.socket.remoteAddress || '';
   const isLocal =
@@ -1505,28 +2374,48 @@ app.post('/api/ai/remove-key', async (req, res) => {
   geminiClient = null;
   geminiReachable = false;
   llmReachable = false;
+  providerStatus = 'NOT_CONFIGURED';
+  discoveredGeminiModels = [];
+  lastVerifiedAt = null;
+  lastInferenceLatencyMs = null;
   geminiLastErrorCode = 'NO_API_KEY';
   llmLastErrorCode = 'NO_API_KEY';
-
-  const localCandidates = [
-    path.resolve(__dirname, '.env.local'),
-    path.resolve(process.cwd(), 'gateway/.env.local'),
-  ];
-  for (const p of localCandidates) {
-    if (fs.existsSync(p)) {
-      try {
-        fs.unlinkSync(p);
-        console.log(`[IBVAP Gateway] Removed ${p}`);
-      } catch {}
-    }
-  }
+  llmLastErrorMessage = null;
 
   await verifyAndSelectLLM();
   return res.json({
     success: true,
-    message: 'API key removed. Switched to offline mode.',
+    providerStatus: 'NOT_CONFIGURED',
+    message: 'API key cleared from server memory. Switched to offline mode.',
   });
 });
+
+async function fetchAiServiceFrameAtTimestamp(
+  clipHash: string | undefined,
+  targetSec: number
+): Promise<{ frameBase64: string; actualTimeSec: number; durationSec?: number } | null> {
+  if (!clipHash || !/^[a-f0-9]{16}$/i.test(clipHash) || !Number.isFinite(targetSec)) {
+    return null;
+  }
+  try {
+    const res = await fetch(
+      `${getAiServiceUrl()}/media/${encodeURIComponent(clipHash)}/frame?t=${encodeURIComponent(targetSec.toFixed(2))}`,
+      { signal: AbortSignal.timeout(3500) }
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as any;
+    if (typeof json?.frameBase64 === 'string' && typeof json?.actualTimeSec === 'number') {
+      return {
+        frameBase64: json.frameBase64,
+        actualTimeSec: json.actualTimeSec,
+        durationSec: typeof json.durationSec === 'number' ? json.durationSec : undefined,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 // POST /api/ai/chat and /api/chat - Conversational interactive surveillance assistant
 app.post(
@@ -1554,34 +2443,232 @@ app.post(
       attachedCrop,
       attachedTrackId,
       context,
+      cameraId,
+      analysisId,
+      clipHash,
       cameraName,
+      currentTime,
+      requestedTimestampSec: explicitRequestedTs,
+      queryIntent: explicitQueryIntent,
+      sampledFrames: clientSampledFrames,
       stream,
     } = parsed.data;
 
+    const clientFrameTimestampSec =
+      typeof currentTime === 'number' && Number.isFinite(currentTime)
+        ? Number(currentTime.toFixed(2))
+        : typeof context?.videoTime === 'number' && Number.isFinite(context.videoTime)
+          ? Number(context.videoTime.toFixed(2))
+          : null;
+
     const isStreamRequested = req.query.stream === 'true' || stream === true;
-    const enrichedContext = await enrichTelemetryContext(context);
+    const queryClass = classifyCopilotQuery(message);
+    const requestedTimestampSec =
+      typeof explicitRequestedTs === 'number' && Number.isFinite(explicitRequestedTs)
+        ? Number(explicitRequestedTs.toFixed(2))
+        : queryClass.requestedTimestampSec;
+    const queryIntent =
+      requestedTimestampSec !== null
+        ? 'timestamp'
+        : queryClass.intent !== 'general_telemetry'
+          ? queryClass.intent
+          : (explicitQueryIntent as any) || queryClass.intent;
 
-    // Exact required system instruction
-    const compactTelemetry = buildCompactTelemetryBlock(enrichedContext, cameraName);
-    const systemInstruction = `You are a surveillance analyst assistant. Look at the image yourself and count what you can see like a careful human observer. Compare with the telemetry, say plainly when they differ, and say which source you trust for what. Answer in 2-4 short, conversational sentences with no templates. Never invent things you cannot see; say "about N" when unsure. Distinguish visible-now from total-in-clip. Refer to tracks by ID when helpful.
-
-SURVEILLANCE TELEMETRY CONTEXT:
-${compactTelemetry}`;
-
-    const failoverList = getFailoverChain();
-    if (failoverList.length > 0) {
-      const images: ChatImageInput[] = [];
-      if (motionFrameBase64) {
-        images.push({
-          dataBase64: motionFrameBase64.replace(/^data:image\/\w+;base64,/, ''),
-          mimeType: 'image/jpeg',
-          caption: '[Preceding video frame captured ~1.0s earlier for motion / trajectory analysis]',
+    let enrichedContext: any;
+    try {
+      enrichedContext = await enrichTelemetryContext(context, {
+        cameraId,
+        analysisId,
+        clipHash,
+      });
+    } catch (ctxErr: any) {
+      if (ctxErr instanceof AnalysisContextError) {
+        return res.status(ctxErr.statusCode).json({
+          error: ctxErr.code,
+          message: ctxErr.message,
+          source: 'validation',
+          timestamp: Date.now(),
         });
       }
-      if (frameBase64) {
+      return res.status(503).json({
+        error: 'CONTEXT_ENRICHMENT_FAILED',
+        message: ctxErr?.message || 'Failed to load authoritative analysis context.',
+        source: 'validation',
+        timestamp: Date.now(),
+      });
+    }
+
+    const authRun = getAuthoritativeAnalysis(enrichedContext);
+    const framesList = authRun?.frames || enrichedContext.frames || [];
+    const maxFrameTs = Array.isArray(framesList)
+      ? framesList.reduce(
+          (mx: number, f: any) => (typeof f?.timestamp === 'number' && f.timestamp > mx ? f.timestamp : mx),
+          0
+        )
+      : 0;
+    const clipDurationSec = authRun?.durationSec && authRun.durationSec > 0 ? authRun.durationSec : maxFrameTs;
+
+    const respondImmediateValidation = (text: string, reasonCode: string, reqTs: number | null) => {
+      if (isStreamRequested) {
+        if (!res.headersSent) {
+          res.setHeader('Content-Type', 'text/event-stream');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.setHeader('Connection', 'keep-alive');
+          if (typeof (res as any).flushHeaders === 'function') (res as any).flushHeaders();
+        }
+        if (!res.writableEnded) {
+          res.write(
+            `data: ${JSON.stringify({
+              text,
+              done: true,
+              source: 'validation',
+              reason: reasonCode,
+              requestedTimestampSec: reqTs,
+              frameTimestampSec: null,
+              providerStatus,
+            })}\n\n`
+          );
+          res.end();
+        }
+        return;
+      }
+      return res.json({
+        text,
+        source: 'validation',
+        reason: reasonCode,
+        requestedTimestampSec: reqTs,
+        frameTimestampSec: null,
+        providerStatus,
+        timestamp: Date.now(),
+      });
+    };
+
+    let effectiveFrameBase64: string | undefined = frameBase64;
+    let effectiveMotionFrameBase64: string | undefined = motionFrameBase64;
+    let effectiveFrameTimestampSec: number | null = clientFrameTimestampSec;
+    let telemetryTimestampSec: number | null = clientFrameTimestampSec;
+    let effectiveSampledFrames: Array<{ timestampSec: number; frameBase64: string }> = [];
+
+    if (queryIntent === 'timestamp' && requestedTimestampSec !== null) {
+      // 1. Validate requested timestamp against clip bounds cleanly
+      if (requestedTimestampSec < 0 || (clipDurationSec > 0 && requestedTimestampSec > clipDurationSec + 0.5)) {
+        const rangeLabel = clipDurationSec > 0 ? ` (0.0s–${clipDurationSec.toFixed(1)}s)` : '';
+        return respondImmediateValidation(
+          `Requested timestamp ${requestedTimestampSec.toFixed(1)}s is outside the active clip duration${rangeLabel} on ${cameraName || authRun?.cameraName || 'this camera'} and could not be analyzed. Please ask for a timestamp within the recorded clip.`,
+          'TIMESTAMP_OUT_OF_RANGE',
+          requestedTimestampSec
+        );
+      }
+
+      // 2. Enforce alignment between supplied image and requested timestamp; NEVER keep a mismatched live playback frame (e.g. 16.2s for 10s query)
+      const isSuppliedFrameAligned =
+        Boolean(frameBase64) &&
+        clientFrameTimestampSec !== null &&
+        Math.abs(clientFrameTimestampSec - requestedTimestampSec) <= 0.65;
+
+      if (isSuppliedFrameAligned) {
+        effectiveFrameBase64 = frameBase64;
+        effectiveFrameTimestampSec = clientFrameTimestampSec;
+      } else {
+        effectiveFrameBase64 = undefined;
+        effectiveMotionFrameBase64 = undefined;
+        effectiveFrameTimestampSec = null;
+
+        const targetHash = authRun?.clipHash || clipHash;
+        const extracted = await fetchAiServiceFrameAtTimestamp(targetHash, requestedTimestampSec);
+        if (extracted && Math.abs(extracted.actualTimeSec - requestedTimestampSec) <= 1.25) {
+          effectiveFrameBase64 = extracted.frameBase64;
+          effectiveFrameTimestampSec = Number(extracted.actualTimeSec.toFixed(2));
+        }
+      }
+
+      // 3. Time-aligned stored frame detections (never stale entities from 16.2s!)
+      const frameTol = framesList.length >= 15 ? 1.0 : 2.5;
+      const alignedTargetTs = effectiveFrameTimestampSec ?? requestedTimestampSec;
+      const nearestTel = findNearestTimelineFrame(framesList, alignedTargetTs, frameTol);
+
+      if (!effectiveFrameBase64 && !nearestTel) {
+        return respondImmediateValidation(
+          `Requested timestamp ${requestedTimestampSec.toFixed(1)}s could not be analyzed because neither a decoded frame nor a stored analysis sample was available near that time.`,
+          'TIMESTAMP_FRAME_UNAVAILABLE',
+          requestedTimestampSec
+        );
+      }
+
+      if (nearestTel) {
+        enrichedContext.entities = Array.isArray(nearestTel.frame.objects) ? nearestTel.frame.objects : [];
+        telemetryTimestampSec = Number((nearestTel.frame.timestamp ?? alignedTargetTs).toFixed(2));
+        enrichedContext.videoTime = effectiveFrameTimestampSec ?? telemetryTimestampSec;
+      } else {
+        enrichedContext.entities = [];
+        telemetryTimestampSec = effectiveFrameTimestampSec;
+        enrichedContext.videoTime = effectiveFrameTimestampSec ?? requestedTimestampSec;
+      }
+    } else if (queryIntent === 'follow_up_correction') {
+      // Do not attach random live frame or regenerate unrelated counts on generic follow-up correction
+      effectiveFrameBase64 = undefined;
+      effectiveMotionFrameBase64 = undefined;
+      effectiveFrameTimestampSec = null;
+    } else if (queryIntent === 'whole_clip') {
+      enrichedContext.includeTimelineDigest = true;
+      if (Array.isArray(clientSampledFrames) && clientSampledFrames.length > 0) {
+        effectiveSampledFrames = clientSampledFrames;
+        effectiveFrameBase64 = undefined;
+        effectiveMotionFrameBase64 = undefined;
+        effectiveFrameTimestampSec = null;
+      }
+    } else if (queryIntent === 'current_frame' || effectiveFrameBase64) {
+      // Align current-frame telemetry to frozen snapshot timestamp when stored frames exist
+      if (clientFrameTimestampSec !== null) {
+        enrichedContext.videoTime = clientFrameTimestampSec;
+        if (framesList.length > 0) {
+          const nearestCurrent = findNearestTimelineFrame(framesList, clientFrameTimestampSec, 0.8);
+          if (nearestCurrent && Array.isArray(nearestCurrent.frame.objects) && nearestCurrent.frame.objects.length > 0) {
+            enrichedContext.entities = nearestCurrent.frame.objects;
+            telemetryTimestampSec = Number((nearestCurrent.frame.timestamp ?? clientFrameTimestampSec).toFixed(2));
+          }
+        }
+      }
+    }
+
+    const validClipTrackIds = new Set<number>();
+    if (Array.isArray(framesList)) {
+      for (const f of framesList) {
+        for (const o of f?.objects || []) {
+          if (typeof o?.id === 'number') validClipTrackIds.add(o.id);
+        }
+      }
+    }
+    const frameTrackIds = new Set<number>();
+    for (const o of enrichedContext?.entities || []) {
+      if (typeof o?.id === 'number') frameTrackIds.add(o.id);
+    }
+
+    const images: ChatImageInput[] = [];
+    if (effectiveSampledFrames.length > 0) {
+      effectiveSampledFrames.forEach((sf, idx) => {
+        if (sf?.frameBase64) {
+          images.push({
+            dataBase64: sf.frameBase64.replace(/^data:image\/\w+;base64,/, ''),
+            mimeType: 'image/jpeg',
+            caption: `[Representative sampled frame #${idx + 1} at ${sf.timestampSec.toFixed(1)}s of ${clipDurationSec.toFixed(1)}s clip]`,
+          });
+        }
+      });
+    } else {
+      if (effectiveMotionFrameBase64) {
         images.push({
-          dataBase64: frameBase64.replace(/^data:image\/\w+;base64,/, ''),
+          dataBase64: effectiveMotionFrameBase64.replace(/^data:image\/\w+;base64,/, ''),
           mimeType: 'image/jpeg',
+          caption: '[Preceding video frame captured ~1.0s earlier for motion comparison]',
+        });
+      }
+      if (effectiveFrameBase64) {
+        const tsLabel = effectiveFrameTimestampSec !== null ? `${effectiveFrameTimestampSec.toFixed(1)}s` : 'current playback time';
+        images.push({
+          dataBase64: effectiveFrameBase64.replace(/^data:image\/\w+;base64,/, ''),
+          mimeType: 'image/jpeg',
+          caption: `[Single camera still frame at playback timestamp ${tsLabel}]`,
         });
       }
       if (attachedCrop) {
@@ -1591,20 +2678,80 @@ ${compactTelemetry}`;
           caption: `[Target optical crop for Track #${attachedTrackId || 'selected'}]`,
         });
       }
+    }
+
+    const hasStillFrame = images.length > 0;
+    const sampledTimestampsSec =
+      effectiveSampledFrames.length > 0 ? effectiveSampledFrames.map((s) => Number(s.timestampSec.toFixed(2))) : undefined;
+    const reportedFrameTs =
+      effectiveSampledFrames.length > 1
+        ? null
+        : effectiveFrameBase64 || attachedCrop
+          ? effectiveFrameTimestampSec
+          : null;
+    const frameTimeLabel =
+      effectiveFrameTimestampSec !== null ? `${effectiveFrameTimestampSec.toFixed(1)}s` : 'current playback time';
+    const verifiedIdsList =
+      frameTrackIds.size > 0 ? Array.from(frameTrackIds).map((id) => `#${id}`).join(', ') : 'none at this timestamp';
+
+    let scopeGuidance = '';
+    if (queryIntent === 'follow_up_correction') {
+      scopeGuidance =
+        `FOLLOW-UP CORRECTION RULE: The operator is reporting a correction or inaccuracy ("${sanitizeTelemetryString(message, 140)}"). Explicitly acknowledge that the earlier response may have been inaccurate or mismatched against the clip or their view, ask which specific timestamp, visible count, license plate, or track needs clarification, and DO NOT invent or generate an unrelated fresh frame description or new count.`;
+    } else if (queryIntent === 'whole_clip') {
+      scopeGuidance = hasStillFrame
+        ? `WHOLE-CLIP VISUAL SCOPE & HONESTY: You received ${images.length} representative sampled frame(s) [${(sampledTimestampsSec || [effectiveFrameTimestampSec ?? 0]).map((t) => `${t}s`).join(', ')}] from a ${clipDurationSec.toFixed(1)}s video; you did NOT inspect continuous video playback, and a single still frame never depicts the full ${clipDurationSec.toFixed(1)}s video. Report full-clip unique vehicle, pedestrian, class, and plate totals strictly from authoritativeRun in PostgreSQL.`
+        : `WHOLE-CLIP TELEMETRY SCOPE: No video image was attached. Report full-clip counts, class breakdowns, plates, and timeline behavior strictly from authoritativeRun in PostgreSQL. Never claim direct visual inspection of continuous video.`;
+    } else if (hasStillFrame) {
+      scopeGuidance = `VISUAL SCOPE & HONESTY: You are inspecting a single still camera frame captured at playback timestamp ${frameTimeLabel}${effectiveMotionFrameBase64 ? ' (plus a ~1s preceding motion frame)' : ''}${attachedCrop ? ` (plus cropped target Track #${attachedTrackId || 'selected'})` : ''}. You did NOT inspect the full video file. Always distinguish visible objects in this single still frame at ${frameTimeLabel} from full-clip PostgreSQL authoritativeRun totals.`;
+    } else {
+      scopeGuidance = `VISUAL SCOPE & HONESTY: No camera frame image was supplied in this request. Rely strictly on the stored database/tracker telemetry below and do not claim direct visual inspection of video or frames.`;
+    }
+
+    const structureInstruction =
+      queryIntent === 'follow_up_correction'
+        ? `Respond in 2-3 clear sentences acknowledging the operator's correction and asking for clarification on what specifically needs review.`
+        : `Structure your response clearly separating:\n**Visual observation:** What you directly observe ONLY in the supplied frame(s)${hasStillFrame ? ` at ${frameTimeLabel}` : ' (or state "No image supplied" if text-only)'}.\n**Recorded analysis:** Authoritative counts, classes, plates, and time-aligned tracks strictly from PostgreSQL authoritativeRun.\n**Discrepancy:** Any difference between visual observation and recorded telemetry (or "None observed" / note why a still frame differs from full-clip unique totals).\nOnly cite Track #IDs present in verifiedTrackIdsAtTimestamp (${verifiedIdsList}). Never invent, guess, or extrapolate track IDs or override stored PostgreSQL totals.`;
+
+    const compactTelemetry = buildCompactTelemetryBlock(enrichedContext, cameraName);
+    const systemInstruction = `You are a forensic surveillance analyst assistant. Count or describe only what you can directly observe in the supplied image(s) and compare against stored PostgreSQL telemetry. ${structureInstruction}
+
+${scopeGuidance}
+
+SURVEILLANCE TELEMETRY CONTEXT:
+${compactTelemetry}`;
+
+    const failoverList = getFailoverChain();
+    let lastOnlineFailure: {
+      status: Exclude<ProviderStatusState, 'NOT_CONFIGURED' | 'CONFIGURING' | 'CONNECTED'>;
+      code: string;
+      message: string;
+      latencyMs: number;
+    } | null = null;
+
+    if (failoverList.length > 0) {
+      const normalizedHistory: ChatHistoryMessage[] = history
+        .filter((h) => h.sender !== 'system' && Boolean(h.text && h.text.trim()))
+        .map((h) => ({
+          sender: h.sender === 'ai' || h.sender === 'system' ? 'assistant' : h.sender,
+          text: h.text,
+        }));
 
       const chatOptions: UnifiedChatOptions = {
         message: message || 'Please analyze this surveillance scene.',
-        history,
+        history: normalizedHistory,
         systemInstruction,
         images,
-        temperature: 0.3,
+        temperature: 0.2,
       };
 
       for (let i = 0; i < failoverList.length; i++) {
         const provConfig = failoverList[i];
+        const requestStartMs = Date.now();
         try {
           if (isStreamRequested) {
             let chunksSent = 0;
+            let accumulatedStreamText = '';
             try {
               await executeUnifiedStreamChat(provConfig, chatOptions, {
                 onChunk: (chunkText) => {
@@ -1617,11 +2764,32 @@ ${compactTelemetry}`;
                     }
                   }
                   chunksSent++;
+                  accumulatedStreamText += chunkText;
                   if (!res.writableEnded) {
                     res.write(`data: ${JSON.stringify({ text: chunkText })}\n\n`);
                   }
                 },
                 onDone: (doneMeta) => {
+                  const totalLatency = doneMeta.latencyMs ?? Math.max(1, Date.now() - requestStartMs);
+                  llmReachable = true;
+                  geminiReachable = doneMeta.provider === 'gemini' ? true : geminiReachable;
+                  providerStatus = 'CONNECTED';
+                  llmLastErrorCode = null;
+                  geminiLastErrorCode = null;
+                  llmLastErrorMessage = null;
+                  lastVerifiedAt = Date.now();
+                  lastInferenceLatencyMs = totalLatency;
+
+                  const trackAudit = verifyCopilotTrackReferences(
+                    accumulatedStreamText,
+                    frameTrackIds,
+                    validClipTrackIds
+                  );
+                  if (trackAudit.unverifiedTrackIds.length > 0 && !res.writableEnded) {
+                    const warnNote = `\n\n_Grounding note: Cited Track ${trackAudit.unverifiedTrackIds.map((id) => `#${id}`).join(', ')} is not verified in the stored analysis._`;
+                    res.write(`data: ${JSON.stringify({ text: warnNote })}\n\n`);
+                  }
+
                   if (!res.headersSent) {
                     res.setHeader('Content-Type', 'text/event-stream');
                     res.setHeader('Cache-Control', 'no-cache');
@@ -1635,16 +2803,40 @@ ${compactTelemetry}`;
                         provider: doneMeta.provider,
                         source: doneMeta.source,
                         visionUsed: doneMeta.visionUsed,
+                        latencyMs: totalLatency,
+                        frameTimestampSec: reportedFrameTs,
+                        requestedTimestampSec,
+                        telemetryTimestampSec,
+                        sampledTimestampsSec,
+                        unverifiedTrackIds: trackAudit.unverifiedTrackIds,
+                        providerStatus: 'CONNECTED',
                       })}\n\n`
                     );
                     res.end();
                   }
                 },
                 onError: (err) => {
-                  console.warn(`[IBVAP /api/ai/chat] Streaming error on provider ${provConfig.provider}:`, err.message);
+                  const provLabel = provConfig.provider === 'gemini' ? 'Gemini' : provConfig.provider;
+                  const classified = classifyGeminiError(err, provLabel);
+                  const failLatency = Math.max(1, Date.now() - requestStartMs);
+                  if (!lastOnlineFailure || provConfig.provider === activeProvider) {
+                    lastOnlineFailure = { ...classified, latencyMs: failLatency };
+                  }
+                  console.warn(`[IBVAP /api/ai/chat] Streaming error on provider ${provConfig.provider} [${classified.status}]:`, classified.message);
                   if (chunksSent === 0 && i < failoverList.length - 1) {
                     return; // Try next fallback provider
                   }
+                  if (provConfig.provider === activeProvider || i === 0) {
+                    llmReachable = false;
+                    if (provConfig.provider === 'gemini') geminiReachable = false;
+                    providerStatus = classified.status;
+                    llmLastErrorCode = classified.code;
+                    geminiLastErrorCode = classified.code;
+                    llmLastErrorMessage = classified.message;
+                  }
+
+                  const effectiveFailure = lastOnlineFailure || { ...classified, latencyMs: failLatency };
+
                   if (!res.headersSent) {
                     res.setHeader('Content-Type', 'text/event-stream');
                     res.setHeader('Cache-Control', 'no-cache');
@@ -1652,13 +2844,32 @@ ${compactTelemetry}`;
                   }
                   if (!res.writableEnded) {
                     const fallbackText = computeOfflineTrackerFallback(enrichedContext, message, cameraName);
-                    res.write(`data: ${JSON.stringify({ text: fallbackText, done: true, source: 'fallback', reason: err.message })}\n\n`);
+                    res.write(
+                      `data: ${JSON.stringify({
+                        text: fallbackText,
+                        done: true,
+                        source: 'fallback',
+                        reason: effectiveFailure.code,
+                        failureCategory: effectiveFailure.status,
+                        errorMessage: effectiveFailure.message,
+                        providerStatus: effectiveFailure.status,
+                        latencyMs: effectiveFailure.latencyMs,
+                        frameTimestampSec: reportedFrameTs,
+                        requestedTimestampSec,
+                        telemetryTimestampSec,
+                      })}\n\n`
+                    );
                     res.end();
                   }
                 },
               });
             } catch (streamErr: any) {
-              console.warn(`[IBVAP /api/ai/chat] Stream call failed for ${provConfig.provider}:`, streamErr?.message || streamErr);
+              const provLabel = provConfig.provider === 'gemini' ? 'Gemini' : provConfig.provider;
+              const classified = classifyGeminiError(streamErr, provLabel);
+              if (!lastOnlineFailure || provConfig.provider === activeProvider) {
+                lastOnlineFailure = { ...classified, latencyMs: Math.max(1, Date.now() - requestStartMs) };
+              }
+              console.warn(`[IBVAP /api/ai/chat] Stream call failed for ${provConfig.provider} [${classified.status}]:`, classified.message);
             }
 
             if (res.writableEnded || chunksSent > 0) {
@@ -1667,18 +2878,53 @@ ${compactTelemetry}`;
           } else {
             const result = await executeUnifiedChat(provConfig, chatOptions);
             if (result && result.text) {
+              const totalLatency = result.latencyMs ?? Math.max(1, Date.now() - requestStartMs);
+              llmReachable = true;
+              geminiReachable = result.provider === 'gemini' ? true : geminiReachable;
+              providerStatus = 'CONNECTED';
+              llmLastErrorCode = null;
+              geminiLastErrorCode = null;
+              llmLastErrorMessage = null;
+              lastVerifiedAt = Date.now();
+              lastInferenceLatencyMs = totalLatency;
+
+              const trackAudit = verifyCopilotTrackReferences(result.text, frameTrackIds, validClipTrackIds);
+              const finalText =
+                trackAudit.unverifiedTrackIds.length > 0
+                  ? `${result.text}\n\n_Grounding note: Cited Track ${trackAudit.unverifiedTrackIds.map((id) => `#${id}`).join(', ')} is not verified in the stored analysis._`
+                  : result.text;
+
               return res.json({
-                text: result.text,
+                text: finalText,
                 source: result.source,
                 provider: result.provider,
                 model: result.model,
                 visionUsed: result.visionUsed,
+                latencyMs: totalLatency,
+                frameTimestampSec: reportedFrameTs,
+                requestedTimestampSec,
+                telemetryTimestampSec,
+                sampledTimestampsSec,
+                unverifiedTrackIds: trackAudit.unverifiedTrackIds,
+                providerStatus: 'CONNECTED',
                 timestamp: Date.now(),
               });
             }
           }
         } catch (provErr: any) {
-          console.warn(`[IBVAP /api/ai/chat] Provider ${provConfig.provider} failed:`, provErr?.message || provErr);
+          const provLabel = provConfig.provider === 'gemini' ? 'Gemini' : provConfig.provider;
+          const classified = classifyGeminiError(provErr, provLabel);
+          const failLatency = Math.max(1, Date.now() - requestStartMs);
+          if (!lastOnlineFailure || provConfig.provider === activeProvider) {
+            lastOnlineFailure = { ...classified, latencyMs: failLatency };
+            llmReachable = false;
+            if (provConfig.provider === 'gemini') geminiReachable = false;
+            providerStatus = classified.status;
+            llmLastErrorCode = classified.code;
+            geminiLastErrorCode = classified.code;
+            llmLastErrorMessage = classified.message;
+          }
+          console.warn(`[IBVAP /api/ai/chat] Provider ${provConfig.provider} failed [${classified.status}]:`, classified.message);
           if (res.writableEnded) return;
         }
       }
@@ -1686,6 +2932,12 @@ ${compactTelemetry}`;
 
     // Offline (no key or all providers failed): minimal honest tracker-only fallback
     const fallbackText = computeOfflineTrackerFallback(enrichedContext, message, cameraName);
+    const reasonCode = lastOnlineFailure?.code || llmLastErrorCode || geminiLastErrorCode || 'NO_API_KEY';
+    const failureCategory =
+      lastOnlineFailure?.status ||
+      (getEffectiveLLMConfig() ? (providerStatus === 'CONNECTED' ? 'INFERENCE_FAILED' : providerStatus) : 'NOT_CONFIGURED');
+    const errorMessage = lastOnlineFailure?.message || llmLastErrorMessage || undefined;
+
     if (isStreamRequested) {
       if (!res.headersSent) {
         res.setHeader('Content-Type', 'text/event-stream');
@@ -1696,7 +2948,21 @@ ${compactTelemetry}`;
         }
       }
       if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ text: fallbackText, done: true, source: 'fallback', reason: llmLastErrorCode || geminiLastErrorCode || 'NO_API_KEY' })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            text: fallbackText,
+            done: true,
+            source: 'fallback',
+            reason: reasonCode,
+            failureCategory,
+            errorMessage,
+            providerStatus: failureCategory,
+            latencyMs: lastOnlineFailure?.latencyMs,
+            frameTimestampSec: reportedFrameTs,
+            requestedTimestampSec,
+            telemetryTimestampSec,
+          })}\n\n`
+        );
         res.end();
       }
       return;
@@ -1706,7 +2972,14 @@ ${compactTelemetry}`;
       return res.json({
         text: fallbackText,
         source: 'fallback',
-        reason: llmLastErrorCode || geminiLastErrorCode || 'NO_API_KEY',
+        reason: reasonCode,
+        failureCategory,
+        errorMessage,
+        providerStatus: failureCategory,
+        latencyMs: lastOnlineFailure?.latencyMs,
+        frameTimestampSec: reportedFrameTs,
+        requestedTimestampSec,
+        telemetryTimestampSec,
         timestamp: Date.now(),
       });
     }
@@ -1773,9 +3046,19 @@ Structure your answer into:
       }
     }
 
+    let enrichedExplainContext: any = { cameras: camera ? [camera] : [], alerts, entities };
+    try {
+      enrichedExplainContext = await enrichTelemetryContext(
+        { cameraId: camera?.id, cameras: camera ? [camera] : [], alerts, entities },
+        { cameraId: camera?.id }
+      );
+    } catch {
+      // Fall back cleanly to unavailable message if Core Service cannot validate
+    }
+
     const fallback = generateGroundedFallbackResponse(
       'explain scene',
-      { cameras: camera ? [camera] : [], alerts, entities },
+      enrichedExplainContext,
       camera?.name
     );
     return res.json({
@@ -1832,31 +3115,44 @@ const LETTER_TO_DIGIT: Record<string, string> = {
   'B': '8',
 };
 
+const STANDARD_PLATE_REGEX = /^([A-Z]{2})([0-9]{1,2})([A-Z]{1,3})([0-9]{1,4})$/;
+
 export function positionAwareCorrection(candidate: string): string {
   const text = candidate.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (text.length < 8 || text.length > 11) return text;
+  if (text.length < 7 || text.length > 11) return text;
   const chars = text.split('');
   const n = chars.length;
 
   // Bharat series: YY BH NNNN LL (length 9 or 10)
   if (n >= 9 && ['BH', '8H', 'BI', 'B1', '0H'].includes(chars.slice(2, 4).join(''))) {
-    chars[0] = LETTER_TO_DIGIT[chars[0]] || chars[0];
-    chars[1] = LETTER_TO_DIGIT[chars[1]] || chars[1];
-    chars[2] = 'B';
-    chars[3] = 'H';
-    for (let i = 4; i < Math.min(8, n); i++) chars[i] = LETTER_TO_DIGIT[chars[i]] || chars[i];
-    for (let i = 8; i < n; i++) chars[i] = DIGIT_TO_LETTER[chars[i]] || chars[i];
-    const corr = chars.join('');
+    const bh = [...chars];
+    bh[0] = LETTER_TO_DIGIT[bh[0]] || bh[0];
+    bh[1] = LETTER_TO_DIGIT[bh[1]] || bh[1];
+    bh[2] = 'B';
+    bh[3] = 'H';
+    for (let i = 4; i < Math.min(8, n); i++) bh[i] = LETTER_TO_DIGIT[bh[i]] || bh[i];
+    for (let i = 8; i < n; i++) bh[i] = DIGIT_TO_LETTER[bh[i]] || bh[i];
+    const corr = bh.join('');
     if (/^[0-9]{2}BH[0-9]{4}[A-Z]{1,2}$/.test(corr)) return corr;
   }
 
-  // Standard Indian Series: State (2 letters) + RTO (1-2 digits) + Series (1-3 letters) + Number (4 digits)
-  // 1. State Prefix: Positions 0 and 1 MUST be letters
-  chars[0] = DIGIT_TO_LETTER[chars[0]] || chars[0];
-  chars[1] = DIGIT_TO_LETTER[chars[1]] || chars[1];
+  // Preserve already-valid 3-4 digit registrations and clean 1-2 series clipped fragments (e.g. HR51AZ39) untouched
+  const existing = text.match(STANDARD_PLATE_REGEX);
+  if (existing && VALID_INDIAN_STATES.has(existing[1]) && (existing[4].length >= 3 || existing[3].length <= 2)) {
+    return text;
+  }
 
-  // If prefix isn't a known state, attempt single-character nearest correction
-  const prefix = chars.slice(0, 2).join('');
+  // Standard Indian Series prefix: Positions 0 and 1 MUST be letters
+  const baseChars = [...chars];
+  if (baseChars[0] === '0' && ['L', '1', 'I'].includes(baseChars[1])) {
+    baseChars[0] = 'D';
+    baseChars[1] = 'L';
+  } else {
+    baseChars[0] = DIGIT_TO_LETTER[baseChars[0]] || baseChars[0];
+    baseChars[1] = DIGIT_TO_LETTER[baseChars[1]] || baseChars[1];
+  }
+
+  const prefix = baseChars.slice(0, 2).join('');
   if (!VALID_INDIAN_STATES.has(prefix)) {
     for (const validCode of VALID_INDIAN_STATES) {
       if (validCode[0] === prefix[0] || validCode[1] === prefix[1]) {
@@ -1865,55 +3161,66 @@ export function positionAwareCorrection(candidate: string): string {
           ('8B'.includes(prefix[0]) && validCode[0] === 'B') ||
           ('1I'.includes(prefix[0]) && ['J', 'I'].includes(validCode[0]))
         ) {
-          chars[0] = validCode[0];
-          chars[1] = validCode[1];
+          baseChars[0] = validCode[0];
+          baseChars[1] = validCode[1];
           break;
         }
       }
     }
   }
 
-  // 2. Vehicle Number: Last 4 characters MUST be digits
+  let bestCandidate: string | null = null;
+  let bestScore = -1e9;
+
+  for (const tailLen of [4, 3]) {
+    if (n - 2 - tailLen < 2) continue;
+    const middleLen = n - 2 - tailLen;
+    for (const rtoLen of [2, 1]) {
+      const serLen = middleLen - rtoLen;
+      if (serLen < 1 || serLen > 3) continue;
+      const cand = [...baseChars];
+      for (let i = 2; i < 2 + rtoLen; i++) cand[i] = LETTER_TO_DIGIT[cand[i]] || cand[i];
+      for (let i = 2 + rtoLen; i < 2 + rtoLen + serLen; i++) cand[i] = DIGIT_TO_LETTER[cand[i]] || cand[i];
+      for (let i = n - tailLen; i < n; i++) cand[i] = LETTER_TO_DIGIT[cand[i]] || cand[i];
+
+      const candStr = cand.join('');
+      const m = candStr.match(STANDARD_PLATE_REGEX);
+      if (m && VALID_INDIAN_STATES.has(m[1])) {
+        let edits = 0;
+        for (let i = 0; i < n; i++) if (text[i] !== candStr[i]) edits++;
+        const score = -edits * 100 + (tailLen === 4 ? 10 : 0) + (rtoLen === 2 ? 2 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          bestCandidate = candStr;
+        }
+      }
+    }
+  }
+
+  if (bestCandidate !== null) return bestCandidate;
+
+  const fallback = [...baseChars];
   for (let i = Math.max(2, n - 4); i < n; i++) {
-    chars[i] = LETTER_TO_DIGIT[chars[i]] || chars[i];
+    fallback[i] = LETTER_TO_DIGIT[fallback[i]] || fallback[i];
   }
-
-  // 3. Middle section: RTO digits then Series letters
-  if (n === 10) {
-    // SS DD LL NNNN: unambiguous slots
-    chars[2] = LETTER_TO_DIGIT[chars[2]] || chars[2];
-    chars[3] = LETTER_TO_DIGIT[chars[3]] || chars[3];
-    chars[4] = DIGIT_TO_LETTER[chars[4]] || chars[4];
-    chars[5] = DIGIT_TO_LETTER[chars[5]] || chars[5];
-  } else if (n === 9) {
-    // Slot 2 is always RTO digit; Slot 4 is always Series letter
-    chars[2] = LETTER_TO_DIGIT[chars[2]] || chars[2];
-    chars[4] = DIGIT_TO_LETTER[chars[4]] || chars[4];
-    // Slot 3 is ambiguous; do not swap
-  } else if (n === 11) {
-    chars[2] = LETTER_TO_DIGIT[chars[2]] || chars[2];
-    chars[3] = LETTER_TO_DIGIT[chars[3]] || chars[3];
-    chars[4] = DIGIT_TO_LETTER[chars[4]] || chars[4];
-    chars[5] = DIGIT_TO_LETTER[chars[5]] || chars[5];
-    chars[6] = DIGIT_TO_LETTER[chars[6]] || chars[6];
-  }
-
-  return chars.join('');
+  return fallback.join('');
 }
 
 export function validateStrictIndianPlate(plateText: string): {
   isValid: boolean;
   formatType: 'standard' | 'bharat' | 'invalid';
 } {
-  if (!plateText || plateText.length < 8 || plateText.length > 11) {
+  const clean = (plateText || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!clean || clean.length < 7 || clean.length > 11) {
     return { isValid: false, formatType: 'invalid' };
   }
-  if (/^[0-9]{2}BH[0-9]{4}[A-Z]{1,2}$/.test(plateText)) {
+  if (/^[0-9]{2}BH[0-9]{4}[A-Z]{1,2}$/.test(clean)) {
     return { isValid: true, formatType: 'bharat' };
   }
-  if (/^[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4}$/.test(plateText)) {
-    const state = plateText.slice(0, 2);
-    if (VALID_INDIAN_STATES.has(state)) {
+  const m = clean.match(STANDARD_PLATE_REGEX);
+  if (m && VALID_INDIAN_STATES.has(m[1])) {
+    // Require 3-4 trailing serial digits for strict automated confirmation
+    if (m[4].length >= 3 && Number(m[2]) > 0) {
       return { isValid: true, formatType: 'standard' };
     }
   }
@@ -2211,22 +3518,72 @@ Respond in strict JSON format:
   }
 );
 
-// Generic global error handler (never leaks raw error details)
-app.use(
-  (
-    err: any,
-    _req: express.Request,
-    res: express.Response,
-    _next: express.NextFunction
-  ) => {
-    console.error('[IBVAP Unhandled Server Error]', err);
-    res.status(500).json({
-      error: 'An internal server error occurred while processing the surveillance request.',
-      source: 'fallback',
-      reason: 'internal server error',
+export function attachGatewayWebSocketProxy(server: http.Server): void {
+  server.on('upgrade', (req, clientSocket, head) => {
+    const rawUrl = req.url || '/';
+    let targetPath: string | null = null;
+    if (rawUrl.startsWith('/api/vision/ws/')) {
+      targetPath = rawUrl.replace(/^\/api\/vision/, '');
+    } else if (rawUrl.startsWith('/ws/')) {
+      targetPath = rawUrl;
+    }
+    if (!targetPath) {
+      return;
+    }
+
+    let upstreamUrl: URL;
+    try {
+      upstreamUrl = new URL(targetPath, getAiServiceUrl());
+    } catch {
+      clientSocket.destroy();
+      return;
+    }
+
+    const upstreamPort = parseInt(upstreamUrl.port || (upstreamUrl.protocol === 'https:' ? '443' : '80'), 10);
+    const upstreamSocket = net.connect(upstreamPort, upstreamUrl.hostname, () => {
+      const headerLines: string[] = [
+        `GET ${upstreamUrl.pathname}${upstreamUrl.search} HTTP/1.1`,
+        `Host: ${upstreamUrl.host}`,
+      ];
+      for (const [k, v] of Object.entries(req.headers)) {
+        const lower = k.toLowerCase();
+        if (lower === 'host' || v === undefined) continue;
+        const val = Array.isArray(v) ? v.join(', ') : String(v);
+        headerLines.push(`${k}: ${val}`);
+      }
+      if (process.env.SERVICE_TOKEN) {
+        headerLines.push(`X-Service-Token: ${process.env.SERVICE_TOKEN}`);
+      }
+      headerLines.push('\r\n');
+      upstreamSocket.write(headerLines.join('\r\n'));
+      if (head && head.length > 0) {
+        upstreamSocket.write(head);
+      }
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
     });
-  }
-);
+
+    const cleanup = () => {
+      try { upstreamSocket.destroy(); } catch {}
+      try { clientSocket.destroy(); } catch {}
+    };
+    upstreamSocket.on('error', cleanup);
+    clientSocket.on('error', cleanup);
+    clientSocket.on('close', () => { try { upstreamSocket.destroy(); } catch {} });
+    upstreamSocket.on('close', () => { try { clientSocket.destroy(); } catch {} });
+  });
+}
+
+// Generic global error handler (never leaks raw error details)
+const globalErrorHandler: express.ErrorRequestHandler = (err, _req, res, _next) => {
+  console.error('[IBVAP Unhandled Server Error]', redactSecrets(err));
+  res.status(500).json({
+    error: 'An internal server error occurred while processing the surveillance request.',
+    source: 'fallback',
+    reason: 'internal server error',
+  });
+};
+app.use(globalErrorHandler);
 
 // -------------------------------------------------------------
 // VITE DEV MIDDLEWARE & PRODUCTION STATIC SERVING
@@ -2241,10 +3598,16 @@ async function startServer() {
       process.exit(1);
     }
     if (!serviceToken || defaultTokens.includes(serviceToken)) {
-      process.env.SERVICE_TOKEN = 'ibvap-prod-token-' + Buffer.from(Date.now().toString()).toString('hex');
+      const crypto = await import('node:crypto');
+      process.env.SERVICE_TOKEN = 'ibvap-prod-' + crypto.randomBytes(16).toString('hex');
       console.log('[IBVAP Gateway] Production mode: active with secure auto-generated SERVICE_TOKEN.');
     }
   }
+
+  // Reject unknown API endpoints before SPA catch-all serves index.html
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
 
   const candidateFrontendDirs = [
     path.resolve(process.cwd(), 'frontend'),
@@ -2273,12 +3636,16 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   }
+  app.use(globalErrorHandler);
 
   await verifyAndSelectLLM();
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`IBVAP Gateway running on port ${PORT} [Provider: ${activeProvider}, Model: ${activeLLMModel}]`);
   });
+  attachGatewayWebSocketProxy(server);
 }
 
-startServer();
+if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+  startServer();
+}

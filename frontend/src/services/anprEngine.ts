@@ -1,43 +1,5 @@
-import { createWorker, Worker } from 'tesseract.js';
 import { ANPRResult, BoundingBox, VehicleDossier, ImageANPRResponse, RecognitionState } from '../types';
 import seededRegistryJson from './seededDemoRegistry.json';
-
-let ocrWorkerPromise: Promise<Worker | null> | null = null;
-
-async function getOcrWorker(): Promise<Worker | null> {
-  if (ocrWorkerPromise) return ocrWorkerPromise;
-
-  ocrWorkerPromise = (async () => {
-    try {
-      const origin = typeof window !== 'undefined' ? window.location.origin : undefined;
-      const worker = await createWorker('eng', 1, {
-        langPath: origin,
-        gzip: false,
-        errorHandler: (err) => console.warn('[IBVAP ANPR Tesseract Notice]', err),
-      });
-
-      await worker.setParameters({
-        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-      });
-
-      return worker;
-    } catch (err) {
-      console.warn('[IBVAP ANPR] Local offline traineddata load notice, retrying with standard loader:', err);
-      try {
-        const worker = await createWorker('eng');
-        await worker.setParameters({
-          tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-        });
-        return worker;
-      } catch (fallbackErr) {
-        console.error('[IBVAP ANPR] Tesseract worker initialization failed:', fallbackErr);
-        return null;
-      }
-    }
-  })();
-
-  return ocrWorkerPromise;
-}
 
 export const INDIAN_STATE_RTO_NAMES: Record<string, string> = {
   AN: 'Andaman & Nicobar Islands',
@@ -186,24 +148,31 @@ export function sanitizePlateText(rawText: string, ocrConf: number): PlateValida
     };
   }
 
-  // B. Standard Indian Format: [State Code: 2 letters] [RTO: 1-2 digits] [Series: 1-3 letters] [Number: 1-4 digits per CMVR Rule 50]
+  // B. Standard Indian Format: [State Code: 2 letters] [RTO: 1-2 digits] [Series: 1-3 letters] [Number: 1-4 digits]
   const standardDirect = clean.match(/^([A-Z]{2})(\d{1,2})([A-Z]{1,3})(\d{1,4})$/);
   if (standardDirect && VALID_INDIAN_STATE_CODES.has(standardDirect[1])) {
-    const normPlate = `${standardDirect[1]}${standardDirect[2].padStart(2, '0')}${standardDirect[3]}${standardDirect[4].padStart(4, '0')}`;
-    return {
-      plateText: clean,
-      confidence: baseConfidence,
-      isReadable: true,
-      isValidFormat: true,
-      formatType: 'standard',
-      validationStatus: 'Valid format',
-      stateCode: standardDirect[1],
-      rtoCode: standardDirect[2],
-      series: standardDirect[3],
-      plateNumber: standardDirect[4],
-      standardNormalizedPlate: normPlate,
-      isSyntacticMatch: true,
-    };
+    const numDigits = standardDirect[4];
+    const seriesChars = standardDirect[3];
+    // Preserve clean clipped fragments (1-2 series letters + 1-2 trailing digits, e.g. HR51AZ39, KA01MV66)
+    // so optical repair never mutates a valid series letter ('Z' -> '2') into a fake 3-digit tail.
+    // Only fall through to OCR repair when 3 series letters abut a 1-2 digit tail (e.g. KA51ABI30 -> KA51AB130).
+    if (numDigits.length >= 3 || seriesChars.length <= 2) {
+      const normPlate = `${standardDirect[1]}${standardDirect[2].padStart(2, '0')}${seriesChars}${numDigits.padStart(4, '0')}`;
+      return {
+        plateText: clean,
+        confidence: baseConfidence,
+        isReadable: true,
+        isValidFormat: true,
+        formatType: 'standard',
+        validationStatus: 'Valid format',
+        stateCode: standardDirect[1],
+        rtoCode: standardDirect[2],
+        series: seriesChars,
+        plateNumber: numDigits,
+        standardNormalizedPlate: normPlate,
+        isSyntacticMatch: true,
+      };
+    }
   }
 
   // ----------------------------------------------------
@@ -250,51 +219,68 @@ export function sanitizePlateText(rawText: string, ocrConf: number): PlateValida
       }
     }
 
-    // 2. Try correcting as Standard Indian Format (length 8 to 11)
-    if (candidate.length >= 8 && candidate.length <= 11) {
-      // Last 4 characters are always the registration number digits
-      const rawNumber = candidate.slice(-4);
-      const correctedNumber = rawNumber.split('').map(correctCharToDigit).join('');
-      if (!/^\d{4}$/.test(correctedNumber)) {
-        continue;
-      }
-
-      // First 2 characters are always the state code letters
+    // 2. Try correcting as Standard Indian Format (length 7 to 11; fewest edits wins, preferring 4-digit tail on tie)
+    if (candidate.length >= 7 && candidate.length <= 11) {
       const rawState = candidate.slice(0, 2);
-      const correctedState = rawState.split('').map(correctCharToLetter).join('');
-      if (!VALID_INDIAN_STATE_CODES.has(correctedState)) {
-        continue;
-      }
+      const correctedState =
+        rawState[0] === '0' && ['L', '1', 'I'].includes(rawState[1])
+          ? 'DL'
+          : rawState.split('').map(correctCharToLetter).join('');
+      if (VALID_INDIAN_STATE_CODES.has(correctedState)) {
+        let bestMatch: PlateValidationResult | null = null;
+        let bestScore = -1e9;
 
-      // Middle characters: between index 2 and length - 4
-      const rawMiddle = candidate.slice(2, candidate.length - 4);
-      const middleLen = rawMiddle.length; // Can be 2, 3, 4, or 5 (rtoLen 1-2 + seriesLen 1-3)
+        for (const tailLen of [4, 3]) {
+          const middleLen = candidate.length - 2 - tailLen;
+          if (middleLen < 2) continue;
 
-      // Test all possible partitions of (rtoLen: 1..2, seriesLen: 1..3)
-      for (const rtoLen of [1, 2]) {
-        const seriesLen = middleLen - rtoLen;
-        if (seriesLen >= 1 && seriesLen <= 3) {
-          const rawRto = rawMiddle.slice(0, rtoLen);
-          const rawSeries = rawMiddle.slice(rtoLen);
-
-          const correctedRto = rawRto.split('').map(correctCharToDigit).join('');
-          const correctedSeries = rawSeries.split('').map(correctCharToLetter).join('');
-
-          if (/^\d+$/.test(correctedRto) && /^[A-Z]+$/.test(correctedSeries)) {
-            const correctedPlate = `${correctedState}${correctedRto}${correctedSeries}${correctedNumber}`;
-            return {
-              plateText: correctedPlate,
-              confidence: Math.max(50, baseConfidence - 5),
-              isReadable: true,
-              isValidFormat: true,
-              formatType: 'standard',
-              validationStatus: 'Valid format',
-              stateCode: correctedState,
-              rtoCode: correctedRto,
-              series: correctedSeries,
-              plateNumber: correctedNumber,
-            };
+          const rawNumber = candidate.slice(-tailLen);
+          const correctedNumber = rawNumber.split('').map(correctCharToDigit).join('');
+          if (!new RegExp(`^\\d{${tailLen}}$`).test(correctedNumber)) {
+            continue;
           }
+
+          const rawMiddle = candidate.slice(2, candidate.length - tailLen);
+          for (const rtoLen of [2, 1]) {
+            const seriesLen = middleLen - rtoLen;
+            if (seriesLen >= 1 && seriesLen <= 3) {
+              const rawRto = rawMiddle.slice(0, rtoLen);
+              const rawSeries = rawMiddle.slice(rtoLen);
+
+              const correctedRto = rawRto.split('').map(correctCharToDigit).join('');
+              const correctedSeries = rawSeries.split('').map(correctCharToLetter).join('');
+
+              if (/^\d+$/.test(correctedRto) && Number(correctedRto) > 0 && /^[A-Z]+$/.test(correctedSeries)) {
+                const correctedPlate = `${correctedState}${correctedRto}${correctedSeries}${correctedNumber}`;
+                let edits = 0;
+                for (let idx = 0; idx < candidate.length; idx++) {
+                  if (candidate[idx] !== correctedPlate[idx]) edits++;
+                }
+                const score = -edits * 100 + (tailLen === 4 ? 10 : 0) + (rtoLen === 2 ? 2 : 0);
+                if (score > bestScore) {
+                  bestScore = score;
+                  bestMatch = {
+                    plateText: correctedPlate,
+                    confidence: Math.max(50, baseConfidence - 5),
+                    isReadable: true,
+                    isValidFormat: true,
+                    formatType: 'standard',
+                    validationStatus: 'Valid format',
+                    stateCode: correctedState,
+                    rtoCode: correctedRto,
+                    series: correctedSeries,
+                    plateNumber: correctedNumber,
+                    standardNormalizedPlate: `${correctedState}${correctedRto.padStart(2, '0')}${correctedSeries}${correctedNumber.padStart(4, '0')}`,
+                    isSyntacticMatch: true,
+                  };
+                }
+              }
+            }
+          }
+        }
+
+        if (bestMatch) {
+          return bestMatch;
         }
       }
     }
@@ -684,6 +670,197 @@ export const SIMULATED_VEHICLE_DATABASE: Record<string, any> = {
   },
 };
 
+function stringSimilarityRatio(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const rows = a.length + 1;
+  const cols = b.length + 1;
+  const dp: number[] = Array(cols).fill(0);
+  for (let j = 0; j < cols; j++) dp[j] = j;
+  for (let i = 1; i < rows; i++) {
+    let prevDiag = dp[0];
+    dp[0] = i;
+    for (let j = 1; j < cols; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prevDiag + cost);
+      prevDiag = temp;
+    }
+  }
+  return 1 - dp[cols - 1] / Math.max(a.length, b.length);
+}
+
+/**
+ * Structurally identifies placeholder strings, zero/single-digit OCR noise,
+ * and fuzzy UNREADABLE tokens without maintaining an ad-hoc clip blacklist.
+ */
+export function isPlaceholderOrGarbledOcr(plateText: string): boolean {
+  const clean = (plateText || '').toUpperCase().replace(/[^A-Z0-9]/g, '').trim();
+  if (!clean || clean.length < 4) return true;
+  if (new Set(clean.split('')).size <= 2) return true;
+  const digitCount = (clean.match(/\d/g) || []).length;
+  // Valid Indian registration numbers always contain >= 2 digits (RTO/year + serial).
+  if (digitCount < 2) return true;
+  if (/(UNR[EA]|NREA|READABL)/.test(clean)) return true;
+  if (stringSimilarityRatio(clean, 'UNREADABLE') >= 0.58) return true;
+  return false;
+}
+
+/**
+ * Identifies partial/clipped plate candidates (e.g., missing trailing registration
+ * digits like KA01MV or clipped 1-2 digit tails like KA01MW4 / HR51AZ39 / KA01MV66)
+ * so they remain in Needs Review rather than being presented as confirmed plates.
+ */
+export function isIncompletePlateCandidate(plateText: string): boolean {
+  const clean = (plateText || '').toUpperCase().replace(/[^A-Z0-9]/g, '').trim();
+  if (!clean || isPlaceholderOrGarbledOcr(clean) || clean.length < 6) {
+    return false;
+  }
+  const validation = sanitizePlateText(clean, 90);
+  if (!validation.isValidFormat) {
+    return true;
+  }
+  if (validation.formatType === 'standard') {
+    const candidate = validation.plateText || clean;
+    const match = candidate.match(/^([A-Z]{2})(\d{1,2})([A-Z]{1,3})(\d+)$/);
+    // Clipped 1-2 digit tails must remain unconfirmed in Needs Review.
+    if (!match || match[4].length < 3) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface AnprDisplayDecision {
+  displayMode: 'CONFIRMED' | 'TENTATIVE' | 'CANDIDATE_REVIEW' | 'UNREADABLE';
+  displayText: string;
+  badgeLabel: 'Confirmed' | 'Tentative' | 'Candidate needs review' | 'Plate unreadable';
+  isConfirmed: boolean;
+  isTentative: boolean;
+  isNeedsReview: boolean;
+  isReadable: boolean;
+  isIncompleteCandidate: boolean;
+  showCandidateStringAsPlate: boolean;
+  rawOcrText?: string;
+  confidence: number;
+}
+
+/**
+ * Single authoritative frontend presentation decision for ANPR payloads across
+ * live overlays, quick pills, frame collection, and Registry views.
+ */
+export function evaluateAnprDisplayDecision(anpr?: Partial<ANPRResult> | null): AnprDisplayDecision {
+  if (!anpr) {
+    return {
+      displayMode: 'UNREADABLE',
+      displayText: 'Plate unreadable',
+      badgeLabel: 'Plate unreadable',
+      isConfirmed: false,
+      isTentative: false,
+      isNeedsReview: false,
+      isReadable: false,
+      isIncompleteCandidate: false,
+      showCandidateStringAsPlate: false,
+      confidence: 0,
+    };
+  }
+
+  const rawSource = (anpr.rawOcrText || anpr.plateText || anpr.plateNumber || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .trim();
+  const cleanText = (anpr.plateText || anpr.plateNumber || rawSource)
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .trim();
+  const rawCandidate = rawSource || cleanText || undefined;
+  const conf = typeof anpr.confidence === 'number' ? anpr.confidence : 0;
+  const explicitState = anpr.recognitionState;
+
+  if (
+    anpr.isDistanceGated ||
+    anpr.formatType === 'distance_gated' ||
+    !rawCandidate ||
+    rawCandidate.length < 6 ||
+    isPlaceholderOrGarbledOcr(rawCandidate) ||
+    explicitState === 'UNREADABLE' ||
+    conf < ANPR_CONF_MIN
+  ) {
+    return {
+      displayMode: 'UNREADABLE',
+      displayText: 'Plate unreadable',
+      badgeLabel: 'Plate unreadable',
+      isConfirmed: false,
+      isTentative: false,
+      isNeedsReview: false,
+      isReadable: false,
+      isIncompleteCandidate: false,
+      showCandidateStringAsPlate: false,
+      rawOcrText: rawCandidate,
+      confidence: conf,
+    };
+  }
+
+  const targetCandidate = cleanText || rawCandidate;
+  const incomplete = Boolean(anpr.isIncompleteCandidate) || isIncompletePlateCandidate(targetCandidate);
+  const validation = sanitizePlateText(targetCandidate, conf);
+  const minChar =
+    anpr.charConfidences && anpr.charConfidences.length > 0 ? Math.min(...anpr.charConfidences) : conf;
+
+  if (anpr.isReadable === false && !explicitState) {
+    return {
+      displayMode: 'UNREADABLE',
+      displayText: 'Plate unreadable',
+      badgeLabel: 'Plate unreadable',
+      isConfirmed: false,
+      isTentative: false,
+      isNeedsReview: false,
+      isReadable: false,
+      isIncompleteCandidate: false,
+      showCandidateStringAsPlate: false,
+      rawOcrText: rawCandidate,
+      confidence: conf,
+    };
+  }
+
+  if (
+    !incomplete &&
+    validation.isValidFormat &&
+    conf >= ANPR_CONF_HIGH &&
+    minChar >= 50 &&
+    explicitState !== 'NEEDS_REVIEW'
+  ) {
+    const isTentative = explicitState === 'TENTATIVE';
+    return {
+      displayMode: isTentative ? 'TENTATIVE' : 'CONFIRMED',
+      displayText: targetCandidate,
+      badgeLabel: isTentative ? 'Tentative' : 'Confirmed',
+      isConfirmed: !isTentative,
+      isTentative,
+      isNeedsReview: false,
+      isReadable: true,
+      isIncompleteCandidate: false,
+      showCandidateStringAsPlate: true,
+      rawOcrText: anpr.rawOcrText || rawCandidate,
+      confidence: conf,
+    };
+  }
+
+  return {
+    displayMode: 'CANDIDATE_REVIEW',
+    displayText: 'Candidate needs review',
+    badgeLabel: 'Candidate needs review',
+    isConfirmed: false,
+    isTentative: false,
+    isNeedsReview: true,
+    isReadable: true,
+    isIncompleteCandidate: incomplete,
+    showCandidateStringAsPlate: false,
+    rawOcrText: rawCandidate,
+    confidence: conf,
+  };
+}
+
 /**
  * Computes explicit recognition state:
  * DETECTED, OCR_PENDING, TENTATIVE, CONFIRMED, NEEDS_REVIEW, UNREADABLE
@@ -691,8 +868,8 @@ export const SIMULATED_VEHICLE_DATABASE: Record<string, any> = {
  * 1. Overall OCR confidence >= 80.0%
  * 2. Minimum 2 agreeing independent observations (or single frame >= 95.0%)
  * 3. Per-character confidence passes threshold (>= 50%)
- * 4. Format is syntactically valid under MoRTH rules (1-4 digits permitted)
- * Any near-match, low-confidence reading (< 80%), or conflicting reading MUST be NEEDS_REVIEW
+ * 4. Format is syntactically valid full 3-4 digit CMVR / BH / special format (not incomplete fragment)
+ * Any near-match, clipped fragment, low-confidence reading (< 80%), or conflicting reading MUST be NEEDS_REVIEW
  */
 export function determineRecognitionState(
   plateText: string,
@@ -701,13 +878,14 @@ export function determineRecognitionState(
   charConfidences?: number[]
 ): RecognitionState {
   const clean = (plateText || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!clean || clean.length < 4 || confidence < ANPR_CONF_MIN || clean.includes('UNREADABLE')) {
+  if (!clean || clean.length < 6 || confidence < ANPR_CONF_MIN || isPlaceholderOrGarbledOcr(clean)) {
     return 'UNREADABLE';
   }
+  const incomplete = isIncompletePlateCandidate(clean);
   const statusInfo = determinePlateStatus(clean, confidence);
   const minChar = charConfidences && charConfidences.length > 0 ? Math.min(...charConfidences) : confidence;
 
-  if (statusInfo.isValidFormat && confidence >= ANPR_CONF_HIGH && minChar >= 50) {
+  if (!incomplete && statusInfo.isValidFormat && confidence >= ANPR_CONF_HIGH && minChar >= 50) {
     if (voteCount >= 2 || confidence >= 95) {
       return 'CONFIRMED';
     }
@@ -720,8 +898,8 @@ export function determineRecognitionState(
 /**
  * Determine plate status per requirement:
  * - "Valid format": validated plate format and confidence >= 80%
- * - "Low confidence - needs review": validated plate format but confidence < 80%
- * - "Unreadable": unreadable OCR, format invalid, or garbage text
+ * - "Low confidence - needs review": validated plate format with confidence < 80% or truncated 1-2 digit candidate
+ * - "Unreadable": unreadable OCR, format invalid, or placeholder noise
  */
 export function determinePlateStatus(plateText: string, confidence: number): {
   status: 'Valid format' | 'Low confidence - needs review' | 'Unreadable';
@@ -733,14 +911,14 @@ export function determinePlateStatus(plateText: string, confidence: number): {
   standardNormalizedPlate?: string;
 } {
   const clean = (plateText || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!clean || clean.length < 8 || clean.includes('UNREADABLE') || confidence < ANPR_CONF_MIN) {
+  if (!clean || clean.length < 7 || isPlaceholderOrGarbledOcr(clean) || confidence < ANPR_CONF_MIN) {
     return {
       status: 'Unreadable',
       recognitionState: 'UNREADABLE',
       isValidFormat: false,
       isSyntacticMatch: false,
       formatType: 'invalid',
-      cleanPlate: clean || 'UNREADABLE',
+      cleanPlate: clean || '',
     };
   }
 
@@ -756,7 +934,8 @@ export function determinePlateStatus(plateText: string, confidence: number): {
     };
   }
 
-  if (confidence >= ANPR_CONF_HIGH) {
+  const incomplete = isIncompletePlateCandidate(clean);
+  if (!incomplete && confidence >= ANPR_CONF_HIGH) {
     return {
       status: 'Valid format',
       recognitionState: 'CONFIRMED',
@@ -771,9 +950,9 @@ export function determinePlateStatus(plateText: string, confidence: number): {
   return {
     status: 'Low confidence - needs review',
     recognitionState: 'NEEDS_REVIEW',
-    isValidFormat: true,
+    isValidFormat: !incomplete,
     isSyntacticMatch: true,
-    formatType: validation.formatType,
+    formatType: incomplete ? 'invalid' : validation.formatType,
     cleanPlate: validation.plateText || clean,
     standardNormalizedPlate: validation.standardNormalizedPlate,
   };

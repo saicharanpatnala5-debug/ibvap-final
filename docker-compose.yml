@@ -30,12 +30,28 @@ services:
       - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/ibvap
       - SPRING_DATASOURCE_USERNAME=ibvap
       - SPRING_DATASOURCE_PASSWORD=ibvap_secret
+      - IBVAP_DB_ALLOW_H2_FALLBACK=false
+      - SERVICE_TOKEN=${SERVICE_TOKEN:-ibvap-internal-secret-token-change-in-prod}
     depends_on:
       postgres:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  awiros-service:
+    build:
+      context: ./awiros-service
+      dockerfile: Dockerfile
+    container_name: ibvap-awiros-service
+    ports:
+      - "8001:8001"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -50,8 +66,13 @@ services:
     environment:
       - PORT=8000
       - HOST=0.0.0.0
+      - ENVIRONMENT=production
       - YOLO_MODEL=yolo26s.pt
       - CORE_SERVICE_URL=http://core-service:8080
+      - AWIROS_SERVICE_URL=http://awiros-service:8001
+      - SERVICE_TOKEN=${SERVICE_TOKEN:-ibvap-internal-secret-token-change-in-prod}
+    depends_on:
+      - awiros-service
     volumes:
       - ./samples:/app/samples:ro
       - ai-uploads:/app/data/uploads
@@ -73,8 +94,10 @@ services:
       - PORT=3000
       - CORE_SERVICE_URL=http://core-service:8080
       - AI_SERVICE_URL=http://ai-service:8000
+      - AWIROS_SERVICE_URL=http://awiros-service:8001
+      - SERVICE_TOKEN=${SERVICE_TOKEN:-ibvap-internal-secret-token-change-in-prod}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.8-flash}
     depends_on:
       - core-service
       - ai-service

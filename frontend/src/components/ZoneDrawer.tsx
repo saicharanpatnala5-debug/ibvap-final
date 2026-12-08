@@ -42,11 +42,12 @@ export const ZoneDrawer: React.FC<ZoneDrawerProps> = ({
   const [newZoneName, setNewZoneName] = useState('');
   const [direction, setDirection] = useState<CrossingDirection>('any');
   const [selectedClasses, setSelectedClasses] = useState<ObjectClass[]>([
+    'pedestrian',
     'person',
     'car',
-    'truck',
-    'bus',
-    'motorcycle',
+    'truck/bus',
+    'two-wheeler',
+    'auto-rickshaw',
   ]);
 
   const toggleZoneActive = (zoneId: string) => {
@@ -183,7 +184,7 @@ export const ZoneDrawer: React.FC<ZoneDrawerProps> = ({
                 Trigger On Target Classes
               </label>
               <div className="mt-1 flex flex-wrap gap-1">
-                {(['person', 'car', 'truck', 'bus', 'motorcycle', 'bicycle'] as ObjectClass[]).map(
+                {(['pedestrian', 'person', 'car', 'truck/bus', 'two-wheeler', 'auto-rickshaw', 'bicycle'] as ObjectClass[]).map(
                   (cls) => (
                     <button
                       key={cls}

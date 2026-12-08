@@ -44,7 +44,12 @@ import {
   ObjectTracker,
   LightweightMotionTracker,
 } from '../services/detectionEngine';
-import { extractAndReadLicensePlate } from '../services/anprEngine';
+import {
+  evaluateAnprDisplayDecision,
+  extractAndReadLicensePlate,
+  isIncompletePlateCandidate,
+  isPlaceholderOrGarbledOcr,
+} from '../services/anprEngine';
 import { createAlertIncident } from '../services/riskEngine';
 import { entityStore } from '../services/entityStore';
 import {
@@ -119,6 +124,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   onMetricsUpdate,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const liveStreamImgRef = useRef<HTMLImageElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -156,7 +162,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   const handleQualityChange = async (mode: 'fast' | 'balanced' | 'high') => {
     setQualityMode(mode);
     try {
-      await fetch('/api/v1/model/quality', {
+      await fetch('/api/vision/settings/quality', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ quality: mode }),
@@ -188,7 +194,8 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   const [trackedObjects, setTrackedObjects] = useState<TrackedObject[]>([]);
   const [modelLoading, setModelLoading] = useState<boolean>(true);
   const [inferenceFps, setInferenceFps] = useState<number>(0);
-  const [detectionLatencyMs, setDetectionLatencyMs] = useState<number>(28);
+  const [detectionLatencyMs, setDetectionLatencyMs] = useState<number>(0);
+  const inferenceTimestampsRef = useRef<number[]>([]);
 
   // Zone Drawer state
   const [showZoneDrawer, setShowZoneDrawer] = useState<boolean>(false);
@@ -240,6 +247,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   >(new Map());
   const targetTracksRef = useRef<TrackedObject[]>([]);
   const lastUiUpdateRef = useRef<number>(0);
+  const lastPreAnalyzedUiSigRef = useRef<string>('');
   const lastPreAnalyzedAlertCheckRef = useRef<number>(0);
   const lastEntityStoreSyncRef = useRef<number>(0);
 
@@ -254,10 +262,54 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   // WebSocket streaming connection state to ai-service
   const [isWsConnected, setIsWsConnected] = useState<boolean>(false);
 
-  // Smooth Demo Mode ("Analyze, then play") state
+  // Background Video Analysis state (non-blocking playback + background job subscription)
+  const [jobState, setJobState] = useState(() => videoAnalysisService.getJobState(camera.id));
   const [isPreAnalyzed, setIsPreAnalyzed] = useState<boolean>(() => videoAnalysisService.isAnalyzed(camera.id));
   const [isAnalyzingVideo, setIsAnalyzingVideo] = useState<boolean>(() => videoAnalysisService.isAnalyzing(camera.id));
   const [analysisProgress, setAnalysisProgress] = useState<number>(() => videoAnalysisService.getProgress(camera.id));
+  const [mediaLoadError, setMediaLoadError] = useState<string | null>(null);
+  const hasPlayableMedia = Boolean(
+    camera.sourceUrl &&
+      camera.healthClassification !== 'RELINK_REQUIRED' &&
+      camera.healthClassification !== 'UNAVAILABLE' &&
+      camera.healthClassification !== 'ARCHIVED_TEST_FIXTURE' &&
+      !(camera.hydratedFromPersistence && camera.sourceUrl.startsWith('blob:'))
+  );
+  const isManagedLiveStream = Boolean(
+    hasPlayableMedia &&
+      camera.sourceType === 'stream' &&
+      (camera.aiSourceId || camera.sourceUrl?.toLowerCase().startsWith('rtsp://'))
+  );
+  const effectiveLiveSourceId = camera.aiSourceId || (camera.sourceUrl?.toLowerCase().startsWith('rtsp://') ? camera.id : undefined);
+  const [streamImgRetryTick, setStreamImgRetryTick] = useState(0);
+  const onPlateDetectedRef = useRef(onPlateDetected);
+  onPlateDetectedRef.current = onPlateDetected;
+
+  const cachedAnalysis = videoAnalysisService.getCachedAnalysis(camera.id);
+  const nativeFps = Math.max(1, Math.round(cachedAnalysis?.fps || camera.fps || 30));
+
+  useEffect(() => {
+    setMediaLoadError(null);
+  }, [camera.id, camera.sourceUrl]);
+
+  useEffect(() => {
+    const syncJobState = (nextState: ReturnType<typeof videoAnalysisService.getJobState>) => {
+      setJobState(nextState);
+      setAnalysisProgress(nextState.progressPct || 0);
+      setIsAnalyzingVideo(nextState.status === 'queued' || nextState.status === 'running');
+      if (nextState.status === 'completed' || videoAnalysisService.isAnalyzed(camera.id)) {
+        setIsPreAnalyzed(true);
+      } else if (nextState.status === 'failed' || nextState.status === 'idle') {
+        if (!videoAnalysisService.isAnalyzed(camera.id)) {
+          setIsPreAnalyzed(false);
+        }
+      }
+    };
+    syncJobState(videoAnalysisService.getJobState(camera.id));
+    return videoAnalysisService.subscribe(camera.id, () => {
+      syncJobState(videoAnalysisService.getJobState(camera.id));
+    });
+  }, [camera.id]);
 
   // Weapon Detection (Beta) state - gated behind feature flag (default false)
   const showWeaponsBeta = import.meta.env.VITE_ENABLE_WEAPONS_BETA === 'true';
@@ -283,98 +335,92 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
     }
   };
 
+  const emitDiscoveredPlate = useCallback(
+    (plateInfo: any) => {
+      const cb = onPlateDetectedRef.current;
+      if (!cb) return;
+      cb({
+        plate: plateInfo.plateText || plateInfo.plate || plateInfo.plateNumber,
+        confidence: plateInfo.confidence,
+        cropUrl: plateInfo.cropUrl,
+        vehicleThumbnailUrl: plateInfo.vehicleThumbnailUrl || plateInfo.vehicleCropUrl,
+        vehicleClass: plateInfo.vehicleClass || plateInfo.objectClass,
+        objectClass: plateInfo.objectClass || plateInfo.vehicleClass,
+        cameraId: camera.id,
+        cameraName: camera.name,
+        videoTime: plateInfo.videoTime ?? plateInfo.timestamp ?? 0,
+        trackId: plateInfo.trackId,
+        formatType: plateInfo.formatType,
+        validationStatus: plateInfo.validationStatus,
+      });
+    },
+    [camera.id, camera.name]
+  );
+
   const handleTogglePreAnalysis = async () => {
     if (isPreAnalyzed) {
       setIsPreAnalyzed(false);
       return;
     }
     if (isAnalyzingVideo || !videoRef.current) return;
+    if (camera.sourceUrl?.startsWith('blob:') && mediaLoadError) return;
     setIsAnalyzingVideo(true);
     setAnalysisProgress(0);
     try {
       const res = await videoAnalysisService.analyzeVideo(
         camera.id,
-        camera.fileName || camera.sourceUrl || videoRef.current,
+        camera.sourceUrl || camera.fileName || videoRef.current,
         (pct) => {
           setAnalysisProgress(pct);
         },
-        (plateInfo) => {
-          if (onPlateDetected) {
-            onPlateDetected({
-              plate: plateInfo.plateText || plateInfo.plate || plateInfo.plateNumber,
-              confidence: plateInfo.confidence,
-              cropUrl: plateInfo.cropUrl,
-              vehicleThumbnailUrl: plateInfo.vehicleThumbnailUrl || plateInfo.vehicleCropUrl,
-              vehicleClass: plateInfo.vehicleClass || plateInfo.objectClass,
-              trackId: plateInfo.trackId,
-              timestamp: plateInfo.timestamp || plateInfo.videoTime,
-              validationStatus: plateInfo.validationStatus,
-            });
-          }
-        },
-        camera.fileName
+        (plateInfo) => emitDiscoveredPlate(plateInfo),
+        camera.fileName,
+        camera.name,
+        { clipHash: camera.clipHash }
       );
-      if (res?.discoveredPlates && onPlateDetected) {
+      if (res?.discoveredPlates) {
         for (const dp of res.discoveredPlates) {
-          onPlateDetected({
-            plate: dp.plateText || dp.plate || dp.plateNumber,
-            confidence: dp.confidence,
-            cropUrl: dp.cropUrl,
-            vehicleThumbnailUrl: dp.vehicleThumbnailUrl || dp.vehicleCropUrl,
-            vehicleClass: dp.vehicleClass || dp.objectClass,
-            trackId: dp.trackId,
-            timestamp: dp.timestamp || dp.videoTime,
-            validationStatus: dp.validationStatus,
-          });
+          emitDiscoveredPlate(dp);
         }
       }
       setIsPreAnalyzed(true);
     } catch (err) {
-      console.error('Failed to pre-analyze video:', err);
+      console.error('Failed to analyze video in background:', err);
     } finally {
       setIsAnalyzingVideo(false);
     }
   };
 
-  // Auto-activate cached pre-analysis for seamless playback if available
+  // Attach to or start non-blocking background analysis for durable uploaded files
   useEffect(() => {
     let isSubscribed = true;
-    if (camera.sourceType === 'file' && (camera.sourceUrl || camera.fileName) && !isPreAnalyzed) {
+    const isUsableSource = Boolean(
+      hasPlayableMedia &&
+        !mediaLoadError &&
+        camera.sourceType === 'file' &&
+        camera.sourceUrl &&
+        !camera.sourceUrl.startsWith('blob:')
+    );
+    if (isUsableSource && !videoAnalysisService.isAnalyzed(camera.id) && jobState.status !== 'failed') {
       videoAnalysisService
         .analyzeVideo(
           camera.id,
-          camera.fileName || camera.sourceUrl,
+          camera.sourceUrl || camera.fileName || '',
           undefined,
           (plateInfo) => {
-            if (isSubscribed && onPlateDetected) {
-              onPlateDetected({
-                plate: plateInfo.plateText || plateInfo.plate || plateInfo.plateNumber,
-                confidence: plateInfo.confidence,
-                cropUrl: plateInfo.cropUrl,
-                vehicleThumbnailUrl: plateInfo.vehicleThumbnailUrl || plateInfo.vehicleCropUrl,
-                vehicleClass: plateInfo.vehicleClass || plateInfo.objectClass,
-                trackId: plateInfo.trackId,
-                timestamp: plateInfo.timestamp || plateInfo.videoTime,
-                validationStatus: plateInfo.validationStatus,
-              });
+            if (isSubscribed) {
+              emitDiscoveredPlate(plateInfo);
             }
           },
-          camera.fileName
+          camera.fileName,
+          camera.name,
+          { clipHash: camera.clipHash }
         )
         .then((res) => {
           if (isSubscribed && res && res.isComplete) {
-            if (res.discoveredPlates && onPlateDetected) {
+            if (res.discoveredPlates) {
               for (const dp of res.discoveredPlates) {
-                onPlateDetected({
-                  plate: dp.plateText || dp.plate || dp.plateNumber,
-                  confidence: dp.confidence,
-                  cropUrl: dp.cropUrl,
-                  vehicleThumbnailUrl: dp.vehicleThumbnailUrl || dp.vehicleCropUrl,
-                  vehicleClass: dp.vehicleClass || dp.objectClass,
-                  trackId: dp.trackId,
-                  timestamp: dp.timestamp || dp.videoTime,
-                  validationStatus: dp.validationStatus,
-                });
+                emitDiscoveredPlate(dp);
               }
             }
             setIsPreAnalyzed(true);
@@ -390,86 +436,182 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
     return () => {
       isSubscribed = false;
     };
-  }, [camera.id, camera.sourceUrl, camera.fileName, camera.sourceType, onPlateDetected]);
+  }, [camera.id, camera.sourceUrl, camera.fileName, camera.sourceType, camera.clipHash, camera.name, mediaLoadError, emitDiscoveredPlate]);
 
   const lastRenderTimeRef = useRef<number>(performance.now());
   const renderFpsRef = useRef<number>(60);
   const frameCountRef = useRef<number>(0);
   const lastFpsCalcTimeRef = useRef<number>(performance.now());
 
-  // WebSocket ingestion for ai-service streaming & zone telemetry
+  // WebSocket ingestion for ai-service streaming, plates, stats & zone telemetry via Gateway proxy
   useEffect(() => {
-    const wsUrl = camera.wsUrl || (camera.aiSourceId ? `ws://${window.location.hostname}:8000/ws/${camera.aiSourceId}` : null);
-    if (!wsUrl) return;
+    if (!hasPlayableMedia) return;
+    const rawTarget = camera.wsUrl || (effectiveLiveSourceId ? `/api/vision/ws/${encodeURIComponent(effectiveLiveSourceId)}` : null);
+    if (!rawTarget) return;
+
+    const resolveWsEndpoint = (target: string): string => {
+      if (/^wss?:\/\//i.test(target)) return target;
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const normalized = target.startsWith('/ws/') ? `/api/vision${target}` : target;
+      return `${wsProto}//${window.location.host}${normalized.startsWith('/') ? '' : '/'}${normalized}`;
+    };
 
     let ws: WebSocket | null = null;
     let isCancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryCount = 0;
 
-    try {
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => {
-        if (!isCancelled) setIsWsConnected(true);
-      };
-      ws.onmessage = (event) => {
-        try {
-          const payload = JSON.parse(event.data);
-          if (payload.entities && Array.isArray(payload.entities)) {
-            const mappedTracks: TrackedObject[] = payload.entities.map((e: any) => ({
-              id: typeof e.id === 'number' ? e.id : parseInt(String(e.id).replace(/\D/g, ''), 10) || 100,
-              class: (e.class || 'moving_object') as ObjectClass,
-              confidence: Math.round((e.confidence ?? 0.8) * 100),
-              confidenceTier: (e.confidence ?? 0.8) > 0.7 ? 'high' : (e.confidence ?? 0.8) > 0.4 ? 'medium' : 'low',
-              bbox: {
-                x: e.box[0],
-                y: e.box[1],
-                width: e.box[2],
-                height: e.box[3],
-              },
-              firstSeenTimestamp: Date.now() - (e.age ?? 0) * 33,
-              lastSeenTimestamp: Date.now(),
-              trajectory: [],
-              velocity: Math.round(e.speed ?? 0),
-              direction: e.direction || 'Stationary',
-              isLoitering: false,
-              hasCrossedZoneIds: [],
-              state: e.state,
-              age: e.age,
-              hits: e.hits,
-              speed: e.speed,
-              footpoint: e.footpoint ? { x: e.footpoint[0], y: e.footpoint[1] } : undefined,
-            }));
+    const connect = () => {
+      if (isCancelled) return;
+      try {
+        ws = new WebSocket(resolveWsEndpoint(rawTarget));
+        ws.onopen = () => {
+          retryCount = 0;
+          if (!isCancelled) setIsWsConnected(true);
+        };
+        ws.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            if (payload.entities && Array.isArray(payload.entities)) {
+              const nowEpoch = Date.now();
+              const mappedTracks: TrackedObject[] = payload.entities.map((e: any) => {
+                const bx = e.bbox || (Array.isArray(e.box) ? { x: e.box[0], y: e.box[1], width: e.box[2], height: e.box[3] } : { x: 0, y: 0, width: 0.1, height: 0.1 });
+                const rawConf = typeof e.confidence === 'number' ? e.confidence : 0.8;
+                const confPct = rawConf > 1 ? Math.round(rawConf) : Math.round(rawConf * 100);
+                const rawVel = typeof e.velocity === 'number' ? e.velocity : (typeof e.speed === 'number' ? e.speed : parseFloat(String(e.speed || '0')) || 0);
+                const fp = e.footpoint
+                  ? Array.isArray(e.footpoint)
+                    ? { x: e.footpoint[0], y: e.footpoint[1] }
+                    : { x: e.footpoint.x, y: e.footpoint.y }
+                  : undefined;
 
-            targetTracksRef.current = mappedTracks;
+                return {
+                  id: typeof e.id === 'number' ? e.id : parseInt(String(e.id).replace(/\D/g, ''), 10) || 100,
+                  class: (e.class || 'moving_object') as ObjectClass,
+                  confidence: confPct,
+                  confidenceTier: confPct >= 70 ? 'high' : confPct >= 40 ? 'medium' : 'low',
+                  bbox: {
+                    x: Number(bx.x || 0),
+                    y: Number(bx.y || 0),
+                    width: Number(bx.width || 0),
+                    height: Number(bx.height || 0),
+                  },
+                  firstSeenTimestamp: nowEpoch - (e.age ?? 0) * 33,
+                  lastSeenTimestamp: nowEpoch,
+                  trajectory: [],
+                  velocity: Math.round(rawVel),
+                  speed: e.speed,
+                  direction: e.direction || 'Stationary',
+                  isLoitering: Boolean(e.isLoitering),
+                  hasCrossedZoneIds: Array.isArray(e.hasCrossedZoneIds) ? e.hasCrossedZoneIds : [],
+                  state: e.state,
+                  age: e.age,
+                  hits: e.hits,
+                  footpoint: fp,
+                  anpr: e.anpr,
+                };
+              });
 
-            // Debounced state update for UI lists
-            const now = performance.now();
-            if (now - lastUiUpdateRef.current > 200) {
-              setTrackedObjects(mappedTracks);
-              lastUiUpdateRef.current = now;
+              targetTracksRef.current = mappedTracks;
+              const prevUnique = entityStore.getCameraState(camera.id)?.cumulativeUniqueEntities || [];
+              const mergedById = new Map<number | string, TrackedObject>();
+              for (const p of prevUnique) mergedById.set(p.id, p);
+              for (const m of mappedTracks) mergedById.set(m.id, m);
+              entityStore.setCameraState(
+                camera.id,
+                camera.name,
+                typeof payload.timestamp === 'number' ? payload.timestamp / 1000 : Date.now() / 1000,
+                mappedTracks,
+                Array.from(mergedById.values())
+              );
+
+              for (const tr of mappedTracks) {
+                if (tr.anpr && (tr.anpr.isValidFormat || tr.anpr.isSyntacticMatch || tr.anpr.isReadable)) {
+                  emitDiscoveredPlate({
+                    ...tr.anpr,
+                    trackId: tr.id,
+                    objectClass: tr.class,
+                    videoTime: typeof payload.timestamp === 'number' ? payload.timestamp / 1000 : 0,
+                  });
+                }
+              }
+
+              const nowPerf = performance.now();
+              if (nowPerf - lastUiUpdateRef.current > 200) {
+                setTrackedObjects(mappedTracks);
+                lastUiUpdateRef.current = nowPerf;
+              }
+              if (payload.stats) {
+                const measuredFps = Math.round(payload.stats.processed_fps || 0);
+                const measuredLat = Math.round(payload.stats.avg_latency_ms || 0);
+                setInferenceFps(measuredFps);
+                if (measuredLat > 0) setDetectionLatencyMs(measuredLat);
+                onMetricsUpdate?.({
+                  cameraId: camera.id,
+                  analysisFps: measuredFps,
+                  detectionLatencyMs: measuredLat,
+                  streamState: payload.stats.frames_processed > 0 ? 'HEALTHY' : 'DEGRADED',
+                });
+              }
+
+              const mediaEl = isManagedLiveStream ? liveStreamImgRef.current : videoRef.current;
+              let snapUrl: string | undefined;
+              if (mediaEl) {
+                try {
+                  if (!offscreenSnapRef.current) {
+                    offscreenSnapRef.current = document.createElement('canvas');
+                    offscreenSnapRef.current.width = 480;
+                    offscreenSnapRef.current.height = 270;
+                  }
+                  const sc = offscreenSnapRef.current;
+                  const sCtx = sc.getContext('2d');
+                  if (sCtx) {
+                    sCtx.drawImage(mediaEl, 0, 0, sc.width, sc.height);
+                    snapUrl = sc.toDataURL('image/jpeg', 0.8);
+                  }
+                } catch {}
+              }
+              const evalAlerts = alertEngineRef.current.evaluate({
+                camera,
+                tracks: mappedTracks,
+                videoTime: 0,
+                isNightMode: Boolean(payload.is_night_mode),
+                canvasSnapshotUrl: snapUrl,
+              });
+              for (const al of evalAlerts) {
+                onAlertGenerated(al);
+              }
             }
+            if (weaponDetectionActive && payload.weapons && Array.isArray(payload.weapons)) {
+              detectedWeaponsRef.current = payload.weapons;
+            }
+          } catch {
+            // Ignore malformed ws frame
           }
-          if (weaponDetectionActive && payload.weapons && Array.isArray(payload.weapons)) {
-            detectedWeaponsRef.current = payload.weapons;
+        };
+        ws.onerror = () => {
+          if (!isCancelled) setIsWsConnected(false);
+        };
+        ws.onclose = () => {
+          if (!isCancelled) {
+            setIsWsConnected(false);
+            const delayMs = Math.min(10000, 1000 * Math.pow(2, retryCount));
+            retryCount += 1;
+            reconnectTimer = setTimeout(connect, delayMs);
           }
-        } catch {
-          // Ignore malformed ws frame
-        }
-      };
-      ws.onerror = () => {
-        if (!isCancelled) setIsWsConnected(false);
-      };
-      ws.onclose = () => {
-        if (!isCancelled) setIsWsConnected(false);
-      };
-    } catch {
-      setIsWsConnected(false);
-    }
+        };
+      } catch {
+        setIsWsConnected(false);
+      }
+    };
 
+    connect();
     return () => {
       isCancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
-  }, [camera.wsUrl, camera.aiSourceId]);
+  }, [camera.wsUrl, effectiveLiveSourceId, hasPlayableMedia, isManagedLiveStream]);
 
   // Rolling frame buffer for motion reasoning (~1s earlier)
   const recentFramesRef = useRef<{ dataUrl: string; time: number }[]>([]);
@@ -478,12 +620,22 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   useEffect(() => {
     registerCameraFrameProvider(camera.id, camera.name, () => {
       const video = videoRef.current;
+      const liveImg = liveStreamImgRef.current;
       const canvas = canvasRef.current;
-      if (!video) return null;
+      const mediaReady = isManagedLiveStream
+        ? Boolean(liveImg && !mediaLoadError && liveImg.complete && liveImg.naturalWidth > 0)
+        : Boolean(video && !mediaLoadError && video.readyState >= 2 && (video.videoWidth || 0) > 0);
+      if (!mediaReady) {
+        return null;
+      }
 
       // Native resolution scaled to max 1280px on long side
-      const origW = video.videoWidth || canvas?.width || 1280;
-      const origH = video.videoHeight || canvas?.height || 720;
+      const origW = isManagedLiveStream
+        ? liveImg!.naturalWidth || canvas?.width || 1280
+        : video!.videoWidth || canvas?.width || 1280;
+      const origH = isManagedLiveStream
+        ? liveImg!.naturalHeight || canvas?.height || 720
+        : video!.videoHeight || canvas?.height || 720;
       const maxDim = Math.max(origW, origH);
       const scale = maxDim > 1280 ? 1280 / maxDim : 1.0;
 
@@ -497,17 +649,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       if (!ctx) return null;
 
       try {
-        if (video.readyState >= 2 && (video.videoWidth || 0) > 0) {
-          ctx.drawImage(video, 0, 0, targetW, targetH);
-        } else if (canvas && canvas.width > 0) {
-          ctx.drawImage(canvas, 0, 0, targetW, targetH);
-        } else {
-          ctx.fillStyle = '#0f172a';
-          ctx.fillRect(0, 0, targetW, targetH);
-          ctx.fillStyle = '#38bdf8';
-          ctx.font = '20px sans-serif';
-          ctx.fillText(`Surveillance Feed: ${camera.name}`, 30, 60);
-        }
+        ctx.drawImage((isManagedLiveStream ? liveImg! : video!), 0, 0, targetW, targetH);
       } catch {
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, targetW, targetH);
@@ -516,7 +658,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       const currentJpeg = snapCanvas.toDataURL('image/jpeg', 0.85);
 
       // Find frame from ~1.0s earlier in buffer
-      const curTime = video.currentTime;
+      const curTime = isManagedLiveStream ? 0 : video!.currentTime;
       const buf = recentFramesRef.current;
       let motionJpeg: string | undefined = undefined;
       for (let i = buf.length - 1; i >= 0; i--) {
@@ -562,10 +704,14 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
     return () => {
       unregisterCameraFrameProvider(camera.id);
     };
-  }, [camera.id, camera.name, isNightMode]);
+  }, [camera.id, camera.name, isNightMode, mediaLoadError, isManagedLiveStream]);
 
-  // Load detection model on mount
+  // Load detection model on mount only when camera has usable playable media
   useEffect(() => {
+    if (!hasPlayableMedia) {
+      setModelLoading(false);
+      return;
+    }
     let mounted = true;
     getDetectionModel()
       .then((model) => {
@@ -583,7 +729,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [hasPlayableMedia]);
 
   // Update video playback speed
   useEffect(() => {
@@ -610,12 +756,14 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   // Video loaded metadata
   const handleLoadedMetadata = () => {
     if (videoRef.current) {
+      setMediaLoadError(null);
       const w = videoRef.current.videoWidth || 1280;
       const h = videoRef.current.videoHeight || 720;
       setVideoResolution({ w, h });
       setDuration(videoRef.current.duration || 0);
+      videoRef.current.playbackRate = playbackSpeed;
 
-      // Attempt auto-play and trigger instant initial detection pass
+      // Immediate playable playback — never wait for background AI analysis
       videoRef.current
         .play()
         .then(() => setIsPlaying(true))
@@ -627,17 +775,19 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
 
   // Immediate detection pass as soon as first video frame is available
   const handleLoadedData = () => {
+    setMediaLoadError(null);
     runDetectionPass();
   };
 
-  // Step frames forwards or backwards (approx 1/30s = 0.0333s)
+  // Step frames forwards or backwards using native clip FPS
   const stepFrame = (forward: boolean) => {
     if (!videoRef.current) return;
     updateLatestReadPlate(null);
     videoRef.current.pause();
     setIsPlaying(false);
     displayTracksRef.current.clear();
-    const step = 1 / 30;
+    targetTracksRef.current = [];
+    const step = 1 / nativeFps;
     const newTime = forward
       ? Math.min(duration, videoRef.current.currentTime + step)
       : Math.max(0, videoRef.current.currentTime - step);
@@ -666,6 +816,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       if (cur < lastVideoTimeRef.current - 1.0) {
         trackerRef.current.reset();
         motionTrackerRef.current.reset();
+        alertEngineRef.current.reset();
         targetTracksRef.current = [];
         displayTracksRef.current.clear();
         trackPlateVotesRef.current = {};
@@ -684,6 +835,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       lastVideoTimeRef.current = time;
       trackerRef.current.reset();
       motionTrackerRef.current.reset();
+      alertEngineRef.current.reset();
       targetTracksRef.current = [];
       displayTracksRef.current.clear();
       trackPlateVotesRef.current = {};
@@ -702,8 +854,22 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
 
   // Continuous background detection loop
   const runDetectionPass = useCallback(async () => {
-    // If remote ai-service is actively streaming over WebSocket, bypass local in-browser model pass
-    if (isWsConnected || isPreAnalyzed) {
+    if (!hasPlayableMedia || mediaLoadError) {
+      return;
+    }
+    // Suppress concurrent live /detect & /ocr/read-plate calls on file sources while background analysis is queued, running, or completed
+    const isFileBackgroundManaged =
+      camera.sourceType === 'file' &&
+      (isAnalyzingVideo ||
+        videoAnalysisService.isAnalyzing(camera.id) ||
+        jobState.status === 'queued' ||
+        jobState.status === 'running' ||
+        jobState.status === 'completed');
+
+    if (isWsConnected || isPreAnalyzed || videoAnalysisService.isAnalyzed(camera.id) || isFileBackgroundManaged) {
+      if (!isPreAnalyzed && videoAnalysisService.isAnalyzed(camera.id)) {
+        setIsPreAnalyzed(true);
+      }
       return;
     }
 
@@ -781,7 +947,13 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       // 2. Real Detection Pass using Fallback Ladder: ai-service -> browser YOLO worker -> COCO-SSD
       const model = await getDetectionModel();
 
-      const ladderResult = await performLadderSurveillanceInference(model, video, isNightMode);
+      const ladderResult = await performLadderSurveillanceInference(model, video, isNightMode, {
+        cameraId: camera.id,
+      });
+      if (videoAnalysisService.isAnalyzed(camera.id)) {
+        setIsPreAnalyzed(true);
+        return;
+      }
       if (weaponDetectionActive && ladderResult.weapons) {
         detectedWeaponsRef.current = ladderResult.weapons;
       } else if (!weaponDetectionActive) {
@@ -789,14 +961,26 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       }
       const rawDetections = ladderResult.detections;
       setCurrentEngine(ladderResult.engine);
-      const measuredFps = Math.round(1000 / Math.max(1, ladderResult.latencyMs));
-      setInferenceFps(measuredFps);
+
+      // Compute true processed inference FPS from monotonic performance.now() pass timestamps
+      const tsDone = performance.now();
+      const tsList = inferenceTimestampsRef.current;
+      tsList.push(tsDone);
+      if (tsList.length > 20) tsList.shift();
+      let measuredInfFps = 0;
+      if (tsList.length >= 2) {
+        const spanSec = (tsList[tsList.length - 1] - tsList[0]) / 1000;
+        if (spanSec > 0.01) {
+          measuredInfFps = Math.round(((tsList.length - 1) / spanSec) * 10) / 10;
+        }
+      }
+      setInferenceFps(measuredInfFps);
       setDetectionLatencyMs(ladderResult.latencyMs);
       onMetricsUpdate?.({
         cameraId: camera.id,
-        analysisFps: measuredFps,
+        analysisFps: measuredInfFps,
         detectionLatencyMs: ladderResult.latencyMs,
-        streamState: 'HEALTHY',
+        streamState: rawDetections.length >= 0 ? 'HEALTHY' : 'DEGRADED',
       });
 
       // 3. Multi-object tracker update with persistent IDs, provisional reconciliation & trajectories
@@ -812,8 +996,15 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
       );
 
       // 4. Automatic ANPR on vehicles in the same background detection pass
+      // Prioritize prominent foreground vehicles over distant background clutter
       const nowMs = Date.now();
-      for (const track of updatedTracks) {
+      const sortedTracks = [...updatedTracks].sort((a, b) => {
+        const areaA = (a.bbox?.width || 0) * (a.bbox?.height || 0);
+        const areaB = (b.bbox?.width || 0) * (b.bbox?.height || 0);
+        return areaB - areaA;
+      });
+
+      for (const track of sortedTracks) {
         const rawClass = (track.class || '').toLowerCase().trim();
         const isPedestrian = rawClass === 'person' || rawClass === 'pedestrian';
         const isVehicle = !isPedestrian && [
@@ -829,16 +1020,22 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
           'bicycle',
         ].some((v) => rawClass.includes(v));
 
+        const currentBboxArea = (track.bbox?.width || 0) * (track.bbox?.height || 0);
+        // Distance gating: tiny distant vehicles (<0.5% screen area) cannot have optically legible plates; do not waste ANPR slots
+        if (currentBboxArea < 0.005) {
+          continue;
+        }
+
         const hasConfirmedValidPlate = Boolean(track.anpr?.isValidFormat);
         const isAlreadyInFlight = inFlightAnprTracksRef.current.has(track.id);
-        const isGlobalLimitReached = inFlightAnprTracksRef.current.size >= 2;
+        const isSignificantCloseUp = currentBboxArea >= 0.015;
+        // Allow higher concurrent capacity for prominent foreground vehicles (up to 4)
+        const isGlobalLimitReached = inFlightAnprTracksRef.current.size >= (isSignificantCloseUp ? 4 : 2);
         const lastAttempt = trackLastAnprTimeRef.current[track.id] || 0;
-        const currentBboxArea = (track.bbox?.width || 0) * (track.bbox?.height || 0);
         const prevBboxArea = trackLastBboxAreaRef.current[track.id] || 0;
         const hasSubstantialGrowth = prevBboxArea > 0 && currentBboxArea >= prevBboxArea * 1.15;
-        const isSignificantCloseUp = currentBboxArea >= 0.015;
         const timeSinceLastAttempt = nowMs - lastAttempt;
-        const canAttemptAnpr = !hasConfirmedValidPlate && !isAlreadyInFlight && !isGlobalLimitReached && (timeSinceLastAttempt > 350 || ((hasSubstantialGrowth || isSignificantCloseUp) && timeSinceLastAttempt > 200));
+        const canAttemptAnpr = !hasConfirmedValidPlate && !isAlreadyInFlight && !isGlobalLimitReached && (timeSinceLastAttempt > 300 || ((hasSubstantialGrowth || isSignificantCloseUp) && timeSinceLastAttempt > 150));
 
         if (isVehicle && canAttemptAnpr) {
           trackLastAnprTimeRef.current[track.id] = nowMs;
@@ -851,34 +1048,41 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
               (track as any).cropDataUrl = anprResult.vehicleCropDataUrl || anprResult.cropDataUrl;
               const bestCrop = anprResult.plateCropDataUrl || anprResult.cropDataUrl;
               const vehThumbnail = anprResult.vehicleCropDataUrl || anprResult.cropDataUrl;
-              const cleanText = (anprResult.plateText || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+              const decision = evaluateAnprDisplayDecision(anprResult);
+              const candidateText = decision.rawOcrText || '';
+              const hasTrailingDigits = /\d+$/.test(candidateText);
 
-              // Filter out microscopic junk (<6 chars or <50% confidence)
-              if (cleanText.length >= 6 && anprResult.confidence >= 50) {
-                const isStandardLength = cleanText.length >= 8 && cleanText.length <= 11;
-                const isHighConfidence = anprResult.confidence >= 75;
-                const isValidCandidate = Boolean(anprResult.isValidFormat && isStandardLength && isHighConfidence);
+              // Filter out placeholder noise, low-confidence junk, or digitless prefix fragments
+              if (
+                decision.displayMode !== 'UNREADABLE' &&
+                candidateText.length >= 6 &&
+                !isPlaceholderOrGarbledOcr(candidateText) &&
+                !(isIncompletePlateCandidate(candidateText) && !hasTrailingDigits) &&
+                anprResult.confidence >= 50
+              ) {
+                const isValidCandidate = Boolean(decision.isConfirmed || decision.isTentative);
+                const isHighConfidence = anprResult.confidence >= 80;
 
-                // Multi-frame voting: single high-confidence observation (>=75%) is emitted immediately; borderline candidates require 2 votes
+                // Multi-frame voting: single high-confidence observation (>=80%) is emitted immediately; borderline candidates require 2 votes
                 const votes = trackPlateVotesRef.current[track.id] || {};
-                votes[cleanText] = (votes[cleanText] || 0) + 1;
+                votes[candidateText] = (votes[candidateText] || 0) + 1;
                 trackPlateVotesRef.current[track.id] = votes;
 
-                const shouldEmit = isValidCandidate ? (isHighConfidence || votes[cleanText] >= 2) : (votes[cleanText] >= 1);
+                const shouldEmit = isValidCandidate ? (isHighConfidence || votes[candidateText] >= 2) : (votes[candidateText] >= 1);
 
                 if (shouldEmit) {
                   updateLatestReadPlate({
-                    plate: anprResult.plateText,
+                    plate: candidateText,
                     confidence: anprResult.confidence,
                     cropUrl: bestCrop,
                     timestamp: Date.now(),
                     isValidFormat: isValidCandidate,
                     formatType: anprResult.formatType,
-                    validationStatus: isValidCandidate ? 'Valid format' : 'Low confidence - needs review',
+                    validationStatus: isValidCandidate ? 'Valid format' : 'Candidate needs review',
                   });
                   if (onPlateDetected) {
                     onPlateDetected({
-                      plate: anprResult.plateText,
+                      plate: candidateText,
                       confidence: anprResult.confidence,
                       cropUrl: bestCrop,
                       vehicleThumbnailUrl: vehThumbnail,
@@ -888,11 +1092,11 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                       trackId: track.id,
                       objectClass: track.class,
                       formatType: anprResult.formatType,
-                      validationStatus: isValidCandidate ? 'Valid format' : 'Low confidence - needs review',
+                      validationStatus: isValidCandidate ? 'Valid format' : 'Candidate needs review',
                       charConfidences: anprResult.charConfidences,
                       scaleUsed: anprResult.scaleUsed,
                       attempts: anprResult.attempts || 1,
-                      bestGuessPlate: anprResult.plateText,
+                      bestGuessPlate: candidateText,
                       isDualRow: anprResult.isDualRow,
                       stateCode: anprResult.stateCode,
                       stateName: anprResult.stateName,
@@ -908,8 +1112,8 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                       detectionConfidence: anprResult.detectionConfidence,
                     });
                   }
-                  if (!autoOpenedPlatesRef.current.has(anprResult.plateText)) {
-                    autoOpenedPlatesRef.current.add(anprResult.plateText);
+                  if (!autoOpenedPlatesRef.current.has(candidateText)) {
+                    autoOpenedPlatesRef.current.add(candidateText);
                   }
                 }
               }
@@ -1016,13 +1220,30 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
     } finally {
       isDetectingRef.current = false;
     }
-  }, [camera, isNightMode, onAlertGenerated, onSelectPlate, isWsConnected]);
+  }, [
+    camera,
+    isNightMode,
+    onAlertGenerated,
+    onSelectPlate,
+    isWsConnected,
+    hasPlayableMedia,
+    mediaLoadError,
+    isAnalyzingVideo,
+    isPreAnalyzed,
+    jobState.status,
+    weaponDetectionActive,
+    detectionLatencyMs,
+    onMetricsUpdate,
+  ]);
 
   // Continuous Pipelined Background Detection Loop:
   // Starts processing frames simultaneously with upload/playback setup,
   // synchronized with compositor frame presentation via requestVideoFrameCallback or throttled timer.
   // Automatically suspends when browser tab is hidden to eliminate idle GPU/CPU drain.
   useEffect(() => {
+    if (!hasPlayableMedia || mediaLoadError) {
+      return;
+    }
     let timeoutId: number | null = null;
     let rvfcId: number | null = null;
     let isCancelled = false;
@@ -1071,6 +1292,9 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
   // High-performance 60 FPS Canvas Rendering & Bounding-Box Interpolation Loop
   // Smoothly lerps bounding boxes between detection passes for silky smooth motion tracking.
   useEffect(() => {
+    if (!hasPlayableMedia || mediaLoadError) {
+      return;
+    }
     let animationFrameId: number;
 
     const renderLoop = () => {
@@ -1105,34 +1329,52 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
             lastFpsCalcTimeRef.current = nowPerf;
           }
 
-          // 0. Smooth Demo Mode ("Analyze, then play") sync OR Lightweight Optical/Motion Tracking
-          if (isPreAnalyzed && video.readyState >= 2) {
+          // 0. Completed Background Analysis Overlay Sync OR Live Optical/Motion Tracking
+          if ((isPreAnalyzed || videoAnalysisService.isAnalyzed(camera.id)) && video.readyState >= 2) {
+            if (!isPreAnalyzed) setIsPreAnalyzed(true);
             const cachedTracks = videoAnalysisService.getDetectionsAtTime(camera.id, video.currentTime);
             targetTracksRef.current = cachedTracks;
-            for (const trk of cachedTracks) {
-              if (trk.anpr && trk.anpr.plateText && !autoOpenedPlatesRef.current.has(trk.anpr.plateText)) {
-                autoOpenedPlatesRef.current.add(trk.anpr.plateText);
-                if (onPlateDetected) {
-                  onPlateDetected({
-                    plate: trk.anpr.plateText,
-                    confidence: trk.anpr.confidence,
-                    cropUrl: trk.anpr.plateCropDataUrl || trk.anpr.cropDataUrl,
-                    vehicleThumbnailUrl: trk.anpr.vehicleCropDataUrl || trk.anpr.cropDataUrl,
-                    cameraId: camera.id,
-                    cameraName: camera.name,
-                    videoTime: video.currentTime,
-                    trackId: trk.id,
-                    objectClass: trk.class,
-                    formatType: trk.anpr.formatType,
-                    validationStatus: trk.anpr.validationStatus,
-                    charConfidences: trk.anpr.charConfidences,
-                    scaleUsed: trk.anpr.scaleUsed,
-                    stateCode: trk.anpr.stateCode,
-                    stateName: trk.anpr.stateName,
-                    rtoCode: trk.anpr.rtoCode,
-                    rtoOffice: trk.anpr.rtoOffice,
-                    vehicleClass: trk.anpr.vehicleClass || trk.class,
-                  });
+            if (cachedTracks.length === 0) {
+              displayTracksRef.current.clear();
+            }
+            const uiSig = cachedTracks
+              .map((t) => `${t.id}:${t.anpr?.plateText || ''}:${t.anpr?.recognitionState || ''}`)
+              .join('|');
+            if (uiSig !== lastPreAnalyzedUiSigRef.current && nowPerf - lastUiUpdateRef.current > 120) {
+              lastPreAnalyzedUiSigRef.current = uiSig;
+              lastUiUpdateRef.current = nowPerf;
+              setTrackedObjects(cachedTracks);
+            }
+            const cachedAnalysis = videoAnalysisService.getCachedAnalysis(camera.id);
+            const hasAuthoritativeDiscoveredPlates = Boolean(
+              cachedAnalysis?.discoveredPlates && cachedAnalysis.discoveredPlates.length > 0
+            );
+            if (!hasAuthoritativeDiscoveredPlates) {
+              for (const trk of cachedTracks) {
+                if (trk.anpr && trk.anpr.plateText && !autoOpenedPlatesRef.current.has(trk.anpr.plateText)) {
+                  autoOpenedPlatesRef.current.add(trk.anpr.plateText);
+                  if (onPlateDetected) {
+                    onPlateDetected({
+                      plate: trk.anpr.plateText,
+                      confidence: trk.anpr.confidence,
+                      cropUrl: trk.anpr.plateCropDataUrl || trk.anpr.cropDataUrl,
+                      vehicleThumbnailUrl: trk.anpr.vehicleCropDataUrl || trk.anpr.cropDataUrl,
+                      cameraId: camera.id,
+                      cameraName: camera.name,
+                      videoTime: video.currentTime,
+                      trackId: trk.id,
+                      objectClass: trk.class,
+                      formatType: trk.anpr.formatType,
+                      validationStatus: trk.anpr.validationStatus,
+                      charConfidences: trk.anpr.charConfidences,
+                      scaleUsed: trk.anpr.scaleUsed,
+                      stateCode: trk.anpr.stateCode,
+                      stateName: trk.anpr.stateName,
+                      rtoCode: trk.anpr.rtoCode,
+                      rtoOffice: trk.anpr.rtoOffice,
+                      vehicleClass: trk.anpr.vehicleClass || trk.class,
+                    });
+                  }
                 }
               }
             }
@@ -1188,7 +1430,10 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                 }
               }
             }
-          } else if (nowPerf - lastMotionCheckRef.current > 32) {
+          } else if (
+            !(camera.sourceType === 'file' && (isAnalyzingVideo || jobState.status === 'queued' || jobState.status === 'running')) &&
+            nowPerf - lastMotionCheckRef.current > 32
+          ) {
             lastMotionCheckRef.current = nowPerf;
             if (!video.paused && video.readyState >= 2 && !isWsConnected) {
               const motionRegions = motionTrackerRef.current.detectMotion(video);
@@ -1331,6 +1576,10 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
               const isProvisional = !!obj.isProvisional;
               // Clean presentation: Suppress provisional motion boxes when not in debug mode
               if (isProvisional && !isDebugMode) continue;
+              // Giant scene envelope suppression: Never draw boxes covering most of the screen (Issue I-06)
+              if (bbox.width > 0.55 || bbox.height > 0.55 || (bbox.width * bbox.height) > 0.25) {
+                continue;
+              }
               const isPedestrian = obj.class === 'pedestrian' || obj.class === 'person';
               const isTwoWheeler = obj.class === 'two-wheeler' || obj.class === 'motorcycle' || obj.class === 'bicycle';
               const isThreeWheeler = obj.class === 'three-wheeler' || obj.class === 'auto-rickshaw';
@@ -1468,21 +1717,17 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
             ctx.textAlign = 'left';
             ctx.fillText(labelText, badgeX + 5, badgeY + 12);
 
-            // ANPR License Plate Badge on Vehicles with Indian NHAI/RTO Format Validation Status
+            // ANPR License Plate Badge on Vehicles with authoritative display integrity
             if (isVehicle && obj.anpr) {
-              const isRead = obj.anpr.isReadable && obj.anpr.plateText !== 'Unreadable';
-              const isConfirmed = obj.anpr.recognitionState === 'CONFIRMED' || (obj.anpr.isValidFormat && isRead && (obj.anpr.confidence || 0) >= 80);
-              const isTentative = obj.anpr.recognitionState === 'TENTATIVE';
-              const formatLabel = isConfirmed
-                ? 'Confirmed'
-                : isTentative
-                ? 'Tentative'
+              const decision = evaluateAnprDisplayDecision(obj.anpr);
+              const isRead = decision.isReadable;
+              const isConfirmed = decision.isConfirmed;
+              const isTentative = decision.isTentative;
+              const plateStr = decision.showCandidateStringAsPlate
+                ? `ANPR: ${decision.displayText} (${decision.confidence}%) • ${decision.badgeLabel}`
                 : isRead
-                ? 'Needs Review'
-                : 'Unreadable';
-              const plateStr = isRead
-                ? `ANPR: ${obj.anpr.plateText} (${obj.anpr.confidence}%) • ${formatLabel}`
-                : `ANPR: Unreadable • ${formatLabel}`;
+                ? `ANPR: ${decision.badgeLabel}`
+                : `ANPR: Plate unreadable`;
               const plateW = ctx.measureText(plateStr).width + 12;
               const plateY = Math.min(cH - 4, by + bh + 16);
               const plateX = Math.max(1, Math.min(cW - plateW - 1, bx));
@@ -1645,8 +1890,9 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
         clickY <= obj.bbox.y + obj.bbox.height
     );
 
-    if (clickedTrack?.anpr?.isReadable && clickedTrack.anpr.plateText !== 'Unreadable') {
-      onSelectPlate(clickedTrack.anpr.plateText, clickedTrack.anpr.cropDataUrl);
+    const clickedDecision = clickedTrack?.anpr ? evaluateAnprDisplayDecision(clickedTrack.anpr) : null;
+    if (clickedDecision && clickedDecision.showCandidateStringAsPlate) {
+      onSelectPlate(clickedDecision.displayText, clickedTrack!.anpr!.cropDataUrl);
     }
   };
 
@@ -1738,14 +1984,22 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
               <span>{videoResolution.w}x{videoResolution.h}</span>
               <span>•</span>
               <span className="font-mono text-neutral-300">
-                {inferenceFps > 0 ? `${inferenceFps} FPS` : 'Analyzing'}
+                {camera.sourceType === 'file'
+                  ? `${nativeFps} FPS (clip)`
+                  : inferenceFps > 0
+                  ? `${inferenceFps} FPS`
+                  : 'Connecting'}
               </span>
               <span>•</span>
               <span
                 className="font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-800/40 rounded px-1.5 py-0.5 text-[10px]"
-                title="Visual feedback: local motion tracking provides instant provisional boxes in <30ms, confirmed by neural detection in ~70-90ms"
+                title="Measured inference pipeline latency and processing status"
               >
-                ⚡ &lt;30ms motion / ~{detectionLatencyMs}ms AI
+                {isPreAnalyzed
+                  ? 'Recorded Background Analysis'
+                  : detectionLatencyMs > 0
+                  ? `${inferenceFps > 0 ? `${inferenceFps} inf FPS · ` : ''}${detectionLatencyMs}ms ${currentEngine === 'ai-service' ? 'AI' : currentEngine}`
+                  : 'Inference Standby'}
               </span>
             </div>
           </div>
@@ -1802,7 +2056,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
             </button>
           )}
 
-          {/* Smooth Demo Mode Button for Uploaded Videos */}
+          {/* Non-blocking Background Video Analysis Indicator */}
           {camera.sourceType === 'file' && (
             <button
               id={`smooth-demo-btn-${camera.id}`}
@@ -1813,21 +2067,31 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                   ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-300 hover:bg-emerald-900/50'
                   : isAnalyzingVideo
                   ? 'border-cyan-500/60 bg-cyan-950/50 text-cyan-300'
+                  : jobState.status === 'failed'
+                  ? 'border-rose-500/60 bg-rose-950/50 text-rose-300 hover:bg-rose-900/60'
                   : 'border-neutral-700 bg-neutral-800 text-neutral-300 hover:bg-neutral-700'
               }`}
               title={
                 isPreAnalyzed
-                  ? 'Smooth 30 FPS Demo Mode Active (Click to switch to live inference)'
-                  : 'Pre-analyze video in background for smooth 30 FPS playback with zero stutter'
+                  ? `Analysis complete (${nativeFps} FPS timeline ready)`
+                  : isAnalyzingVideo
+                  ? `Background analysis in progress (${analysisProgress}%). Video playback remains uninterrupted.`
+                  : jobState.status === 'failed'
+                  ? `Background analysis failed: ${jobState.error || 'Click to retry'}`
+                  : 'Start background AI video analysis without blocking playback'
               }
             >
-              <Sparkles className={`h-3 w-3 ${isPreAnalyzed ? 'text-emerald-400' : isAnalyzingVideo ? 'text-cyan-400 animate-spin' : 'text-neutral-400'}`} />
+              <Sparkles className={`h-3 w-3 ${isPreAnalyzed ? 'text-emerald-400' : isAnalyzingVideo ? 'text-cyan-400 animate-spin' : jobState.status === 'failed' ? 'text-rose-400' : 'text-neutral-400'}`} />
               <span>
                 {isPreAnalyzed
-                  ? '⚡ 30 FPS Mode'
+                  ? `⚡ ${nativeFps} FPS Ready`
                   : isAnalyzingVideo
-                  ? `Analyzing ${analysisProgress}%`
-                  : 'Analyze & Play'}
+                  ? jobState.status === 'queued'
+                    ? 'Queued'
+                    : `Analyzing ${analysisProgress}%`
+                  : jobState.status === 'failed'
+                  ? 'Retry Analysis'
+                  : 'Analyze Video'}
               </span>
             </button>
           )}
@@ -1956,19 +2220,62 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
               : '16 / 9',
         }}
       >
-        <video
-          ref={videoRef}
-          src={camera.sourceUrl}
-          data-filename={camera.fileName}
-          playsInline
-          muted={isMuted}
-          loop
-          onLoadedMetadata={handleLoadedMetadata}
-          onLoadedData={handleLoadedData}
-          onTimeUpdate={handleTimeUpdate}
-          onEnded={() => setIsPlaying(false)}
-          className="absolute inset-0 h-full w-full object-fill block"
-        />
+        {isManagedLiveStream && effectiveLiveSourceId ? (
+          <img
+            ref={liveStreamImgRef}
+            src={
+              hasPlayableMedia
+                ? `/api/vision/stream/${encodeURIComponent(effectiveLiveSourceId)}?retry=${streamImgRetryTick}`
+                : undefined
+            }
+            alt={camera.name}
+            crossOrigin="anonymous"
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setVideoResolution({ w: img.naturalWidth, h: img.naturalHeight });
+              }
+              setMediaLoadError(null);
+              setModelLoading(false);
+              setIsPlaying(true);
+            }}
+            onError={() => {
+              setMediaLoadError(`Unable to load live backend stream (${camera.sourceUrl}). Verify stream connectivity and AI-Service status.`);
+              setTimeout(() => setStreamImgRetryTick((t) => t + 1), 3500);
+            }}
+            className="absolute inset-0 h-full w-full object-fill block"
+          />
+        ) : (
+          <video
+            ref={videoRef}
+            src={
+              hasPlayableMedia && camera.sourceUrl && !camera.sourceUrl.toLowerCase().startsWith('rtsp://')
+                ? camera.sourceUrl
+                : undefined
+            }
+            data-filename={camera.fileName}
+            playsInline
+            muted={isMuted}
+            loop
+            onLoadedMetadata={handleLoadedMetadata}
+            onLoadedData={handleLoadedData}
+            onTimeUpdate={handleTimeUpdate}
+            onEnded={() => {
+              alertEngineRef.current.reset();
+              setIsPlaying(false);
+            }}
+            onError={() => {
+              if (camera.sourceUrl) {
+                setMediaLoadError(
+                  camera.sourceUrl.startsWith('blob:')
+                    ? 'Legacy temporary browser URL expired. Re-upload footage to store durably on the server.'
+                    : `Unable to load media stream (${camera.sourceUrl}).`
+                );
+              }
+            }}
+            className="absolute inset-0 h-full w-full object-fill block"
+          />
+        )}
 
         {/* AI Overlay Canvas */}
         <canvas
@@ -1979,22 +2286,9 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
           }`}
         />
 
-        {/* Minimalist Pre-Analysis Progress Bar Overlay ("Analyze, then play") */}
-        {isAnalyzingVideo && (
-          <div className="absolute inset-x-6 bottom-16 z-30 flex flex-col gap-1.5 rounded-xl bg-neutral-950/90 border border-cyan-800/80 p-3 shadow-2xl backdrop-blur-md">
-            <div className="flex items-center justify-between text-xs font-mono text-cyan-300">
-              <span className="flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-ping" />
-                Analyzing footage for smooth 30 FPS playback... Video will start automatically once ready.
-              </span>
-              <span className="font-bold">{analysisProgress}%</span>
-            </div>
-            <div className="h-1.5 w-full bg-neutral-800 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all duration-150"
-                style={{ width: `${analysisProgress}%` }}
-              />
-            </div>
+        {mediaLoadError && (
+          <div className="absolute inset-x-6 bottom-16 z-30 flex items-center justify-between gap-3 rounded-xl bg-neutral-950/90 border border-rose-800/80 px-3.5 py-2.5 text-xs text-rose-200 shadow-2xl backdrop-blur-md">
+            <span>{mediaLoadError}</span>
           </div>
         )}
 
@@ -2009,7 +2303,20 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
         {/* Active Track Badges / Quick ANPR Clicker */}
         {trackedObjects.length > 0 && (
           <div className="absolute bottom-3 left-3 flex flex-wrap gap-1.5 max-w-[70%] pointer-events-auto">
-            {trackedObjects.slice(0, 4).map((obj) => (
+            {[...trackedObjects]
+              .sort((a, b) => {
+                const rank = (o: TrackedObject) => {
+                  if (!o.anpr) return 4;
+                  const d = evaluateAnprDisplayDecision(o.anpr);
+                  if (d.isConfirmed) return 0;
+                  if (d.isTentative) return 1;
+                  if (d.isNeedsReview) return 2;
+                  return 3;
+                };
+                return rank(a) - rank(b);
+              })
+              .slice(0, 4)
+              .map((obj) => (
               <div
                 key={obj.id}
                 className="flex items-center gap-1.5 rounded bg-neutral-950/85 border border-neutral-800 px-2 py-0.5 text-[11px] text-neutral-300 backdrop-blur-xs"
@@ -2071,23 +2378,35 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
                 )}
 
                 {obj.anpr && (() => {
-                  const isConfirmed = obj.anpr.recognitionState === 'CONFIRMED' || (obj.anpr.isValidFormat && obj.anpr.isReadable && (obj.anpr.confidence || 0) >= 80);
-                  const isTentative = obj.anpr.recognitionState === 'TENTATIVE';
+                  const decision = evaluateAnprDisplayDecision(obj.anpr);
+                  const isConfirmed = decision.isConfirmed;
+                  const isTentative = decision.isTentative;
+                  const pillText = decision.showCandidateStringAsPlate
+                    ? `${decision.displayText} • ${decision.badgeLabel}`
+                    : decision.badgeLabel;
                   return (
                     <button
-                      onClick={() => onSelectPlate(obj.anpr!.plateText, obj.anpr!.cropDataUrl)}
+                      onClick={() => {
+                        if (decision.showCandidateStringAsPlate) {
+                          onSelectPlate(decision.displayText, obj.anpr!.cropDataUrl);
+                        }
+                      }}
                       className={`ml-1 rounded px-1.5 py-0.5 font-mono text-[10px] border transition-colors ${
                         isConfirmed
                           ? 'bg-emerald-950/80 text-emerald-300 hover:text-emerald-200 border-emerald-600/60'
                           : isTentative
                           ? 'bg-sky-950/80 text-sky-300 hover:text-sky-200 border-sky-600/60'
-                          : 'bg-amber-950/70 text-amber-300 hover:text-amber-200 border-amber-600/50'
+                          : decision.isNeedsReview
+                          ? 'bg-amber-950/70 text-amber-300 hover:text-amber-200 border-amber-600/50'
+                          : 'bg-neutral-800/80 text-neutral-300 border-neutral-700'
                       }`}
-                      title={`ANPR: ${obj.anpr.plateText} (${obj.anpr.validationStatus || 'Format check'})`}
+                      title={
+                        decision.rawOcrText && !decision.showCandidateStringAsPlate
+                          ? `Status: ${decision.badgeLabel} (Raw OCR: ${decision.rawOcrText})`
+                          : `ANPR: ${decision.displayText} (${decision.badgeLabel})`
+                      }
                     >
-                      {obj.anpr.isReadable
-                        ? `${obj.anpr.plateText} • ${isConfirmed ? 'Confirmed' : isTentative ? 'Tentative' : 'Needs Review'}`
-                        : 'Unreadable'}
+                      {pillText}
                     </button>
                   );
                 })()}
@@ -2313,7 +2632,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
               type="button"
               onClick={() => stepFrame(false)}
               className="rounded-lg p-2 text-neutral-400 hover:bg-neutral-800 hover:text-white"
-              title="Step -1 Frame (1/30s)"
+              title={`Step -1 Frame (1/${nativeFps}s)`}
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
@@ -2324,7 +2643,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({
               type="button"
               onClick={() => stepFrame(true)}
               className="rounded-lg p-2 text-neutral-400 hover:bg-neutral-800 hover:text-white"
-              title="Step +1 Frame (1/30s)"
+              title={`Step +1 Frame (1/${nativeFps}s)`}
             >
               <ChevronRight className="h-4 w-4" />
             </button>

@@ -9,7 +9,7 @@
   "scripts": {
     "setup": "node tools/setup.js",
     "demo": "node tools/demo-runner.js",
-    "golden": "playwright test frontend/tests/golden.spec.ts",
+    "golden": "playwright test frontend/tests/golden.spec.ts --config=frontend/playwright.config.ts",
     "dev": "npm --workspace=gateway run dev",
     "dev:all": "node tools/dev-all.js",
     "stop": "node tools/stop-all.js",

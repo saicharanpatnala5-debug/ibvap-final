@@ -40,33 +40,16 @@ export const InvestigationModal: React.FC<InvestigationModalProps> = ({
 }) => {
   if (!isOpen || !incident) return null;
 
-  const isVehicle = ['car', 'truck', 'bus', 'motorcycle'].includes(incident.objectClass);
+  const isVehicle = ['car', 'truck', 'bus', 'truck/bus', 'motorcycle', 'two-wheeler', 'three-wheeler', 'auto-rickshaw'].includes(incident.objectClass);
 
-  // Generate simulated cross-camera journey topology if multiple cameras exist
+  // Authoritative observed timeline event (do not fabricate -18s / +24s synthetic handoffs)
   const crossCameraHandoffs = [
-    {
-      cameraId: incident.cameraId,
-      cameraName: incident.cameraName,
-      timestamp: incident.timestamp - 18000,
-      event: 'Object entering monitored perimeter sector',
-    },
     {
       cameraId: incident.cameraId,
       cameraName: incident.cameraName,
       timestamp: incident.timestamp,
       event: incident.title,
     },
-    ...(allCameras.length > 1
-      ? [
-          {
-            cameraId: allCameras.find((c) => c.id !== incident.cameraId)?.id || 'cam-aux',
-            cameraName:
-              allCameras.find((c) => c.id !== incident.cameraId)?.name || 'Secondary Perimeter Node',
-            timestamp: incident.timestamp + 24000,
-            event: 'Predicted handoff vector along North-East corridor',
-          },
-        ]
-      : []),
   ];
 
   const formatVideoTimestamp = (sec?: number) => {

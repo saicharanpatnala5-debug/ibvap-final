@@ -21,6 +21,8 @@ interface NavbarProps {
   cameraCount: number;
   alertCount: number;
   plateCount?: number;
+  infraStatus?: 'ONLINE' | 'DEGRADED' | 'OFFLINE' | 'CONNECTING';
+  infraDetails?: string;
   onOpenAddCamera: () => void;
   onOpenAccessibility: () => void;
   onLoadDemoScenario?: () => void;
@@ -33,6 +35,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   cameraCount,
   alertCount,
   plateCount = 0,
+  infraStatus = 'CONNECTING',
+  infraDetails,
   onOpenAddCamera,
   onOpenAccessibility,
   onLoadDemoScenario,
@@ -74,6 +78,11 @@ export const Navbar: React.FC<NavbarProps> = ({
       icon: Sparkles,
       iconClass: 'text-amber-400',
     },
+    {
+      id: 'intelligence' as ActiveTab,
+      label: 'Video Intel',
+      icon: Eye,
+    },
     ...(showTopology
       ? [
           {
@@ -101,9 +110,31 @@ export const Navbar: React.FC<NavbarProps> = ({
             <div>
               <div className="flex items-center gap-1.5">
                 <span className="font-bold tracking-tight text-neutral-100 text-base sm:text-lg">IBVAP</span>
-                <span className="hidden sm:inline-flex items-center gap-1 rounded bg-emerald-950/70 border border-emerald-800/60 px-1.5 py-0.5 text-[9px] font-mono font-medium text-emerald-400">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  ONLINE
+                <span
+                  id="navbar-infra-status-badge"
+                  title={infraDetails || `Infrastructure status: ${infraStatus}`}
+                  className={`hidden sm:inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-mono font-medium border ${
+                    infraStatus === 'ONLINE'
+                      ? 'bg-emerald-950/70 border-emerald-800/60 text-emerald-400'
+                      : infraStatus === 'DEGRADED'
+                        ? 'bg-amber-950/70 border-amber-700/70 text-amber-300'
+                        : infraStatus === 'OFFLINE'
+                          ? 'bg-red-950/70 border-red-700/70 text-red-300'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      infraStatus === 'ONLINE'
+                        ? 'bg-emerald-400 animate-pulse'
+                        : infraStatus === 'DEGRADED'
+                          ? 'bg-amber-400'
+                          : infraStatus === 'OFFLINE'
+                            ? 'bg-red-400'
+                            : 'bg-neutral-500 animate-pulse'
+                    }`}
+                  />
+                  {infraStatus}
                 </span>
                 <span
                   id="pipeline-version-badge"

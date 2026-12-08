@@ -28,14 +28,25 @@ interface SearchLogViewProps {
   cameras: CameraFeedItem[];
   onInvestigate: (incident: AlertIncident) => void;
   onSelectPlate: (plate: string) => void;
+  onReplayIncident?: (cameraId: string, videoTime: number, label: string) => void;
   eventLog?: PlatformEventLogEntry[];
 }
+
+const normalizeObjectClassFilter = (cls: string): string => {
+  const c = (cls || '').toLowerCase().trim();
+  if (c === 'pedestrian' || c === 'person' || c === 'rider') return 'person';
+  if (c === 'two-wheeler' || c === 'motorcycle' || c === 'bicycle') return 'two-wheeler';
+  if (c === 'truck/bus' || c === 'truck' || c === 'bus') return 'truck/bus';
+  if (c === 'auto-rickshaw' || c === 'three-wheeler') return 'auto-rickshaw';
+  return c;
+};
 
 export const SearchLogView: React.FC<SearchLogViewProps> = ({
   incidents,
   cameras,
   onInvestigate,
   onSelectPlate,
+  onReplayIncident,
   eventLog = [],
 }) => {
   const [activeViewMode, setActiveViewMode] = useState<'incidents' | 'event_log'>('incidents');
@@ -64,8 +75,12 @@ export const SearchLogView: React.FC<SearchLogViewProps> = ({
         return false;
       }
 
-      if (selectedClass !== 'all' && item.objectClass !== selectedClass) {
-        return false;
+      if (selectedClass !== 'all') {
+        const itemCls = normalizeObjectClassFilter(item.objectClass);
+        const filterCls = normalizeObjectClassFilter(selectedClass);
+        if (itemCls !== filterCls && item.objectClass !== selectedClass) {
+          return false;
+        }
       }
 
       if (selectedSeverity !== 'all' && item.severity !== selectedSeverity) {
@@ -80,18 +95,26 @@ export const SearchLogView: React.FC<SearchLogViewProps> = ({
     });
   }, [incidents, searchTerm, selectedCameraId, selectedClass, selectedSeverity, timeRange]);
 
-  // Filtered append-only event log
+  // Filtered append-only event log (with time range filter too)
   const effectiveEventLog = useMemo(() => {
+    const now = Date.now();
     const list = eventLog.length > 0 ? eventLog : loadStoredEventLog();
-    if (!searchTerm.trim()) return list;
-    const term = searchTerm.toLowerCase();
-    return list.filter(
-      (e) =>
-        e.eventType.toLowerCase().includes(term) ||
-        e.cameraName.toLowerCase().includes(term) ||
-        (e.details && e.details.toLowerCase().includes(term))
-    );
-  }, [eventLog, searchTerm]);
+    return list.filter((e) => {
+      if (selectedCameraId !== 'all' && e.cameraId && e.cameraId !== selectedCameraId) return false;
+      if (timeRange === '15m' && now - e.timestamp > 15 * 60 * 1000) return false;
+      if (timeRange === '1h' && now - e.timestamp > 60 * 60 * 1000) return false;
+      if (timeRange === '24h' && now - e.timestamp > 24 * 60 * 60 * 1000) return false;
+      if (searchTerm.trim()) {
+        const term = searchTerm.toLowerCase();
+        return (
+          e.eventType.toLowerCase().includes(term) ||
+          e.cameraName.toLowerCase().includes(term) ||
+          Boolean(e.details && e.details.toLowerCase().includes(term))
+        );
+      }
+      return true;
+    });
+  }, [eventLog, searchTerm, selectedCameraId, timeRange]);
 
   // Export CSV handler
   const handleExportCsv = () => {
@@ -277,11 +300,11 @@ export const SearchLogView: React.FC<SearchLogViewProps> = ({
                   className="w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-xs text-neutral-200 focus:border-amber-500 focus:outline-none"
                 >
                   <option value="all">All Object Classes</option>
-                  <option value="person">Persons</option>
+                  <option value="person">Persons / Pedestrians</option>
                   <option value="car">Cars</option>
-                  <option value="truck">Trucks</option>
-                  <option value="bus">Buses</option>
-                  <option value="motorcycle">Motorcycles</option>
+                  <option value="truck/bus">Trucks / Buses</option>
+                  <option value="two-wheeler">Two-Wheelers</option>
+                  <option value="auto-rickshaw">Auto-Rickshaws</option>
                 </select>
               </div>
 
@@ -383,7 +406,7 @@ export const SearchLogView: React.FC<SearchLogViewProps> = ({
             </thead>
             <tbody className="divide-y divide-neutral-800/60">
               {filteredIncidents.map((incident) => {
-                const isVehicle = ['car', 'truck', 'bus', 'motorcycle'].includes(incident.objectClass);
+                const isVehicle = ['car', 'truck', 'bus', 'truck/bus', 'motorcycle', 'two-wheeler', 'three-wheeler', 'auto-rickshaw'].includes(incident.objectClass);
 
                 return (
                   <tr key={incident.id} className="hover:bg-neutral-850/40 transition-colors">
@@ -454,13 +477,24 @@ export const SearchLogView: React.FC<SearchLogViewProps> = ({
 
                     {/* Actions */}
                     <td className="py-2.5 px-4 whitespace-nowrap text-right">
-                      <button
-                        type="button"
-                        onClick={() => onInvestigate(incident)}
-                        className="rounded bg-neutral-800 hover:bg-neutral-750 px-2.5 py-1 text-neutral-200 font-medium transition-colors"
-                      >
-                        Investigate
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        {onReplayIncident && incident.videoTime !== undefined && (
+                          <button
+                            type="button"
+                            onClick={() => onReplayIncident(incident.cameraId, Math.max(0, (incident.videoTime || 0) - 3), incident.title)}
+                            className="rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 px-2 py-1 text-amber-300 font-medium transition-colors"
+                          >
+                            Replay
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onInvestigate(incident)}
+                          className="rounded bg-neutral-800 hover:bg-neutral-750 px-2.5 py-1 text-neutral-200 font-medium transition-colors"
+                        >
+                          Investigate
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );

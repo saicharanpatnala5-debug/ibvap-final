@@ -111,9 +111,9 @@ describe('Phase 7 - ANPR Registry & Data Integrity Tests', () => {
   });
 
   describe('cleanCameraName Utility', () => {
-    it('strips WhatsApp video and timestamp boilerplate', () => {
-      expect(cleanCameraName('WhatsApp Video 2026-09-09 at 8.42.08 PM.mp4', 1)).toBe('Camera 1');
-      expect(cleanCameraName('VID_20260909_204208.mp4', 2)).toBe('Camera 2');
+    it('preserves distinguishing date and time from WhatsApp and VID filenames instead of collapsing to Camera 1', () => {
+      expect(cleanCameraName('WhatsApp Video 2026-09-09 at 8.42.08 PM.mp4', 1)).toBe('WhatsApp Video 2026-09-09 8.42.08 PM');
+      expect(cleanCameraName('VID_20260909_204208.mp4', 2)).toBe('VID 20260909 204208');
     });
 
     it('preserves clean descriptive names', () => {

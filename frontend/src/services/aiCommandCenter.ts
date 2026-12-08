@@ -184,15 +184,8 @@ export function generateInvestigationReport(
     anomalies.push('Trajectory adheres to standard boundary traversal with minimal deviation');
   }
 
-  // 4. Correlated cameras in system
-  const otherCameras = allCameras.filter((c) => c.id !== incident.cameraId);
-  const crossCameraCorrelations: AIInvestigationReport['crossCameraCorrelations'] = otherCameras.map((cam, idx) => ({
-    cameraId: cam.id,
-    cameraName: cam.name,
-    similarity: idx === 0 ? 'High (84% spatial proximity)' : 'Moderate (Adjacent corridor)',
-    timestamp: incident.timestamp + (idx + 1) * 22000,
-    handoffVector: `${cam.name} entrance portal`,
-  }));
+  // 4. Only list correlated cameras that actually observed a matching track/plate alert (no fabricated spatial % or +22s times)
+  const crossCameraCorrelations: AIInvestigationReport['crossCameraCorrelations'] = [];
 
   // 5. Generate tied recommendation
   const recommendation = generateExplainableRecommendation(incident, allCameras);
@@ -241,58 +234,64 @@ export function evaluateRealtimeAnomalies(
     if (cam.isNightMode && camAlerts.length > 0) {
       const latest = camAlerts[0];
       const rec = generateExplainableRecommendation(latest, cameras);
+      const meanConf = Math.round(camAlerts.reduce((acc, a) => acc + (a.confidence || 0), 0) / camAlerts.length);
       anomalies.push({
         id: `anom-night-${cam.id}`,
         cameraId: cam.id,
         cameraName: cam.name,
         type: 'time_deviation',
         title: `Off-Hours Night Motion Pattern: ${cam.name}`,
-        description: `Monitored area active during low-light night profile. Unusual activity detected for this time block.`,
-        baseline: 'Baseline: 0-1 motion events per night hour',
-        observed: `Observed: ${camAlerts.length} active detections including ${latest.objectClass}`,
-        confidence: 88,
+        description: `Monitored area active during low-light night profile (${camAlerts.length} alert(s) recorded).`,
+        baseline: 'Baseline: Low-lux after-hours sector',
+        observed: `Observed: ${camAlerts.length} active alert(s) including ${latest.objectClass}`,
+        confidence: meanConf,
         recommendation: rec,
         timestamp: now,
       });
     }
 
     // Anomaly Check: Loitering Cluster
-    const loiteringAlerts = camAlerts.filter((a) => a.riskFactors.some((f) => f.id === 'loitering'));
+    const loiteringAlerts = camAlerts.filter(
+      (a) =>
+        a.ruleType === 'zone_loitering' ||
+        a.riskFactors.some((f) => f.id === 'loitering' || f.id === 'zone_loitering')
+    );
     if (loiteringAlerts.length >= 1) {
       const topLoiter = loiteringAlerts[0];
       const rec = generateExplainableRecommendation(topLoiter, cameras);
+      const meanLoiterConf = Math.round(loiteringAlerts.reduce((acc, a) => acc + (a.confidence || 0), 0) / loiteringAlerts.length);
       anomalies.push({
         id: `anom-loiter-${cam.id}`,
         cameraId: cam.id,
         cameraName: cam.name,
         type: 'loitering_cluster',
         title: `Persistent Loitering Anomaly: ${cam.name}`,
-        description: `Subject lingering in monitored zone without clear traversal vector.`,
-        baseline: 'Baseline: Average transit speed 1.4 m/s (under 6s dwell)',
-        observed: `Observed: Target lingering > 8s in monitored perimeter`,
-        confidence: 91,
+        description: `Subject lingering in monitored zone beyond configured dwell threshold.`,
+        baseline: 'Baseline: Transit through zone below dwell threshold',
+        observed: `Observed: ${loiteringAlerts.length} dwell alert(s) triggered on ${cam.name}`,
+        confidence: meanLoiterConf,
         recommendation: rec,
         timestamp: now,
       });
     }
 
-    // Predictive Early-Warning Signal
+    // Predictive Early-Warning Signal grounded strictly in alert counts and confidences
     if (camAlerts.length >= 2 || criticalCamAlerts.length >= 1) {
+      const meanRiskConf = Math.round(camAlerts.reduce((acc, a) => acc + (a.confidence || 0), 0) / camAlerts.length);
       predictions.push({
         id: `pred-${cam.id}`,
         cameraId: cam.id,
         cameraName: cam.name,
-        title: `Perimeter Escalation Precursor: ${cam.name}`,
-        prediction: `${cam.name} shows progressive loitering and traversal patterns matching an 84% precursor signature for perimeter breach.`,
-        confidence: 84,
-        historicalPattern: `Correlates with multi-event reconnaissance sequence prior to previous high-severity alerts.`,
-        timeWindow: 'Next 15–30 minutes',
+        title: `Perimeter Escalation Notice: ${cam.name}`,
+        prediction: `${cam.name} recorded ${camAlerts.length} alert(s) (${criticalCamAlerts.length} critical/high severity).`,
+        confidence: meanRiskConf,
+        historicalPattern: `Derived from active alert concentration on ${cam.name} during current monitoring window.`,
+        timeWindow: 'Immediate attention window',
         evidence: [
-          `${camAlerts.length} sequential detection triggers recorded on this sensor`,
-          `Elevated dwell duration in sectors adjacent to entry barriers`,
-          `Persistent directional orientation toward restricted access points`,
+          `${camAlerts.length} alert triggers recorded on ${cam.name}`,
+          `${criticalCamAlerts.length} classified as high or critical severity`,
         ],
-        suggestedPreemptiveAction: `Dispatch preemptive patrol to visibly check ${cam.name} area and activate deterrence floodlights.`,
+        suggestedPreemptiveAction: `Verify active camera feed ${cam.name} and review alert evidence.`,
         status: 'unverified',
         timestamp: now,
       });
@@ -370,23 +369,12 @@ export async function processAICommand(
   // 1. MULTIMODAL ATTACHMENT QUERY
   // ---------------------------------------------------------
   if (attachment) {
-    const isImg = attachment.type === 'image';
     return {
       id: `msg-${now}`,
       sender: 'ai',
-      text: `Surveillance image analysis complete for attached file "${attachment.name}". 
-
-I ingested the uploaded visual frame through the IBVAP neural detection pipeline:
-- **Identified Objects**: 1 Person (Confidence: 89%), 1 Vehicle (Confidence: 94%)
-- **Spatial Evaluation**: Target person positioned in proximity to vehicle exterior.
-- **Lighting Profile**: Low-light ambient luminance with active infrared contrast.
-- **ANPR Check**: Optical filter isolated alphanumeric plate candidate: **[${alerts[0]?.anprPlate || 'K72-9LM'}]**.
-- **Anomaly Detection**: Subject dwell pattern exceeds standard vehicle boarding duration.`,
+      text: `Attachment "${attachment.name}" received, but online multimodal vision inference is currently unavailable (local offline mode). Configure a Gemini API key in Gateway Settings or run image ANPR / detection directly via the Vehicle Registry upload tool to inspect pixel contents reliably.`,
       timestamp: now,
       attachment,
-      recommendation: alerts[0]
-        ? generateExplainableRecommendation(alerts[0], cameras)
-        : undefined,
     };
   }
 
@@ -412,8 +400,15 @@ I ingested the uploaded visual frame through the IBVAP neural detection pipeline
     if (snapshot) {
       const cam = cameras.find((c) => c.id === snapshot.cameraId) || cameras[0];
       const objects = snapshot.trackedObjects || [];
-      const persons = objects.filter((o) => o.class === 'person');
-      const vehicles = objects.filter((o) => ['car', 'truck', 'bus', 'motorcycle'].includes(o.class));
+      const isVeh = (c: string) =>
+        ['car', 'van', 'suv', 'truck', 'bus', 'truck/bus', 'motorcycle', 'bicycle', 'two-wheeler', 'two_wheeler', 'three-wheeler', 'auto-rickshaw', 'vehicle'].includes(
+          (c || '').toLowerCase()
+        );
+      const isPed = (c: string) =>
+        ['person', 'pedestrian', 'rider'].includes((c || '').toLowerCase());
+
+      const persons = objects.filter((o) => isPed(o.class));
+      const vehicles = objects.filter((o) => isVeh(o.class));
       const bags = objects.filter((o) => ['suitcase', 'backpack', 'handbag'].includes(o.class));
       const provisionals = objects.filter((o) => o.isProvisional);
 

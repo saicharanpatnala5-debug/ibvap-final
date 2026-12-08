@@ -4,6 +4,14 @@
  */
 
 const { execSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const CACHE_DIR = path.join(ROOT_DIR, '.cache');
+const STOP_SIGNAL_FILE = path.join(CACHE_DIR, 'stop.signal');
+fs.mkdirSync(CACHE_DIR, { recursive: true });
+fs.writeFileSync(STOP_SIGNAL_FILE, String(Date.now()));
 
 console.log('====================================================');
 console.log('       STOPPING ALL RUNNING IBVAP SERVICES          ');

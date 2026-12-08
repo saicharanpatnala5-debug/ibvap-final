@@ -47,7 +47,8 @@ while cap.isOpened():
 cap.release()
 
 print(f"Total tracks tracked in 842pm: {len(track_info)}")
-with open("tools/tracks_842pm.json", "w") as f:
+out_path = os.path.join(os.path.dirname(__file__), "tracks_842pm.json")
+with open(out_path, "w") as f:
     json.dump([
         {
             "id": tr["id"],

@@ -2,19 +2,21 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Camera, FileVideo, Globe, Play, Upload, X, AlertCircle } from 'lucide-react';
 import { CameraFeedItem } from '../types';
 import { SAMPLE_FEED_PRESETS, SampleFeedPreset } from '../data/sampleFeeds';
-import { cleanCameraName } from '../services/storageService';
+import { cleanCameraName, disambiguateCameraName } from '../services/storageService';
 import { getDetectionModel } from '../services/detectionEngine';
 
 interface AddCameraModalProps {
   isOpen: boolean;
   onClose: () => void;
   onAddCamera: (camera: CameraFeedItem) => void;
+  existingCameraNames?: string[];
 }
 
 export const AddCameraModal: React.FC<AddCameraModalProps> = ({
   isOpen,
   onClose,
   onAddCamera,
+  existingCameraNames = [],
 }) => {
   const [activeTab, setActiveTab] = useState<'upload' | 'stream' | 'presets'>('upload');
   const [cameraName, setCameraName] = useState('');
@@ -22,6 +24,8 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const isAutoNameRef = useRef<boolean>(true);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -38,9 +42,9 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
       setSelectedFile(file);
-      if (!cameraName) {
-        // Auto-fill sensible camera name from filename
-        setCameraName(cleanCameraName(file.name));
+      if (!cameraName || isAutoNameRef.current) {
+        isAutoNameRef.current = true;
+        setCameraName(cleanCameraName(file.name, existingCameraNames.length + 1));
       }
       setErrorMessage(null);
     }
@@ -51,48 +55,110 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
     setDragOver(false);
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       const file = e.dataTransfer.files[0];
-      const validExts = ['.mp4', '.webm', '.mov', '.jpg', '.jpeg', '.png', '.webp'];
+      const validExts = ['.mp4', '.webm', '.mov', '.m4v', '.jpg', '.jpeg', '.png', '.webp'];
       const fileExt = '.' + file.name.split('.').pop()?.toLowerCase();
       if (!validExts.includes(fileExt)) {
         setErrorMessage('Please upload a supported surveillance file (.mp4, .webm, .mov, .jpg, .png)');
         return;
       }
       setSelectedFile(file);
-      if (!cameraName) {
-        setCameraName(cleanCameraName(file.name));
+      if (!cameraName || isAutoNameRef.current) {
+        isAutoNameRef.current = true;
+        setCameraName(cleanCameraName(file.name, existingCameraNames.length + 1));
       }
       setErrorMessage(null);
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploading) return;
     setErrorMessage(null);
 
     const now = Date.now();
-    const defaultName = cameraName.trim() || `CAM-${Math.floor(100 + Math.random() * 900)}`;
+    const rawName =
+      cameraName.trim() ||
+      (selectedFile ? cleanCameraName(selectedFile.name, existingCameraNames.length + 1) : `CAM-${Math.floor(100 + Math.random() * 900)}`);
+    const defaultName = disambiguateCameraName(rawName, existingCameraNames);
 
     if (activeTab === 'upload') {
       if (!selectedFile) {
         setErrorMessage('Please select or drop a video file (.mp4, .webm, or .mov)');
         return;
       }
-      const objectUrl = URL.createObjectURL(selectedFile);
-      const newCamera: CameraFeedItem = {
-        id: `cam-${now}-${Math.random().toString(36).substring(2, 6)}`,
-        name: defaultName,
-        sourceType: 'file',
-        sourceUrl: objectUrl,
-        fileName: selectedFile.name,
-        fileSize: selectedFile.size,
-        status: 'active',
-        fps: 30,
-        isNightMode: false,
-        zones: [],
-        createdAt: now,
-      };
-      onAddCamera(newCamera);
-      resetAndClose();
+
+      const fileExt = '.' + (selectedFile.name.split('.').pop()?.toLowerCase() || '');
+      const isImageFile = ['.jpg', '.jpeg', '.png', '.webp'].includes(fileExt);
+
+      if (isImageFile) {
+        const objectUrl = URL.createObjectURL(selectedFile);
+        const newCamera: CameraFeedItem = {
+          id: `cam-${now}-${Math.random().toString(36).substring(2, 6)}`,
+          name: defaultName,
+          sourceType: 'file',
+          sourceUrl: objectUrl,
+          fileName: selectedFile.name,
+          fileSize: selectedFile.size,
+          status: 'active',
+          fps: 30,
+          isNightMode: false,
+          zones: [],
+          createdAt: now,
+          healthClassification: 'READY',
+          sourceOrigin: 'IN_MEMORY_IMAGE',
+          hydratedFromPersistence: false,
+        };
+        onAddCamera(newCamera);
+        resetAndClose();
+        return;
+      }
+
+      // Upload video to durable server storage BEFORE creating camera record
+      setIsUploading(true);
+      try {
+        const formData = new FormData();
+        formData.append('file', selectedFile, selectedFile.name);
+        const uploadRes = await fetch('/api/vision/media/upload', {
+          method: 'POST',
+          body: formData,
+          signal: AbortSignal.timeout(60000),
+        });
+        const uploadData = await uploadRes.json().catch(() => ({}));
+        if (!uploadRes.ok || !uploadData?.mediaUrl) {
+          setErrorMessage(uploadData?.detail || uploadData?.error || `Upload failed (HTTP ${uploadRes.status}). Camera was not created.`);
+          return;
+        }
+
+        const nativeFps = typeof uploadData.fps === 'number' && uploadData.fps > 0 ? uploadData.fps : 30;
+        const newCamera: CameraFeedItem = {
+          id: `cam-${now}-${Math.random().toString(36).substring(2, 6)}`,
+          name: defaultName,
+          sourceType: 'file',
+          sourceUrl: uploadData.mediaUrl,
+          clipHash: uploadData.clipHash,
+          fileName: selectedFile.name,
+          fileSize: selectedFile.size,
+          resolution:
+            uploadData.width && uploadData.height
+              ? { width: uploadData.width, height: uploadData.height }
+              : undefined,
+          status: 'active',
+          fps: nativeFps,
+          isNightMode: false,
+          zones: [],
+          createdAt: now,
+          healthClassification: 'READY',
+          sourceOrigin: 'UPLOAD_MEDIA',
+          hydratedFromPersistence: false,
+        };
+        onAddCamera(newCamera);
+        resetAndClose();
+      } catch (err: any) {
+        setErrorMessage(err?.message || 'Failed to store uploaded video cleanly. Please verify backend connectivity and retry.');
+      } finally {
+        setIsUploading(false);
+      }
+      return;
     } else if (activeTab === 'stream') {
       if (!streamUrl.trim()) {
         setErrorMessage('Please enter an RTSP or HTTP/HLS video stream URL (e.g. rtsp://192.168.1.100:554/live or http://...)');
@@ -106,24 +172,78 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
         return;
       }
 
+      setIsUploading(true);
+      const camId = `cam-${now}-${Math.random().toString(36).substring(2, 6)}`;
+      let isReachable = false;
+      let validatedFps = 25;
+      let validatedResolution: { width: number; height: number } | undefined;
+      let validationMessage: string | undefined;
+      let registeredSourceId: string | undefined;
+      let registeredWsUrl: string | undefined;
+      try {
+        const valRes = await fetch('/api/streams/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: cleanUrl }),
+          signal: AbortSignal.timeout(8500),
+        });
+        const valData = await valRes.json().catch(() => ({}));
+        isReachable = Boolean(valRes.ok && valData?.valid === true && valData?.reachable !== false);
+        if (typeof valData?.fps === 'number' && valData.fps > 0) {
+          validatedFps = valData.fps;
+        }
+        if (typeof valData?.width === 'number' && typeof valData?.height === 'number' && valData.width > 0 && valData.height > 0) {
+          validatedResolution = { width: valData.width, height: valData.height };
+        }
+        if (!isReachable) {
+          validationMessage = valData?.message || `Unable to load media stream (${cleanUrl}).`;
+        } else {
+          // Register an active backend video source in AI-Service so RTSP/HTTP feeds stream via MJPEG + WebSocket
+          const srcForm = new FormData();
+          srcForm.append('source_id', camId);
+          srcForm.append('camera_id', camId);
+          srcForm.append('source_type', isRtsp ? 'rtsp' : 'http');
+          srcForm.append('source_url', cleanUrl);
+          srcForm.append('loop', 'true');
+          const srcRes = await fetch('/api/vision/sources', {
+            method: 'POST',
+            body: srcForm,
+            signal: AbortSignal.timeout(10000),
+          });
+          const srcData = await srcRes.json().catch(() => ({}));
+          if (srcRes.ok && srcData?.source_id) {
+            registeredSourceId = String(srcData.source_id);
+            registeredWsUrl = srcData.ws_url ? String(srcData.ws_url) : `/api/vision/ws/${registeredSourceId}`;
+          } else {
+            isReachable = false;
+            validationMessage = srcData?.detail || srcData?.error || `Stream validated, but backend ingestion registration failed (HTTP ${srcRes.status}).`;
+          }
+        }
+      } catch (err: any) {
+        isReachable = false;
+        validationMessage = `Unable to load media stream (${cleanUrl}): ${err?.message || 'stream unreachable'}`;
+      } finally {
+        setIsUploading(false);
+      }
+
       const newCamera: CameraFeedItem = {
-        id: `cam-${now}-${Math.random().toString(36).substring(2, 6)}`,
+        id: camId,
         name: defaultName,
         sourceType: 'stream',
         sourceUrl: cleanUrl,
-        status: 'active',
-        fps: 25,
+        aiSourceId: registeredSourceId,
+        wsUrl: registeredWsUrl,
+        resolution: validatedResolution,
+        status: isReachable ? 'active' : 'error',
+        fps: validatedFps,
         isNightMode: false,
         zones: [],
         createdAt: now,
+        healthClassification: isReachable ? 'READY' : 'UNAVAILABLE',
+        healthReason: validationMessage,
+        sourceOrigin: 'LIVE_STREAM',
+        hydratedFromPersistence: false,
       };
-
-      // Notify gateway and ai-service of stream intake for background decoding
-      fetch('/api/streams/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: cleanUrl }),
-      }).catch(() => {});
 
       onAddCamera(newCamera);
       resetAndClose();
@@ -132,16 +252,20 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
 
   const handleSelectPreset = (preset: SampleFeedPreset) => {
     const now = Date.now();
+    const isFileUrl = /\.(mp4|webm|mov|m4v)(\?|$)/i.test(preset.url);
     const newCamera: CameraFeedItem = {
       id: `cam-${now}-${Math.random().toString(36).substring(2, 6)}`,
       name: cameraName.trim() || preset.name,
-      sourceType: 'stream',
+      sourceType: isFileUrl ? 'file' : 'stream',
       sourceUrl: preset.url,
       status: 'active',
       fps: 30,
       isNightMode: preset.type === 'perimeter_night',
       zones: [], // Zones are OFF by default on every camera per spec
       createdAt: now,
+      healthClassification: 'READY',
+      sourceOrigin: 'DEMO_PRESET',
+      hydratedFromPersistence: false,
     };
     onAddCamera(newCamera);
     resetAndClose();
@@ -152,6 +276,8 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
     setStreamUrl('');
     setSelectedFile(null);
     setErrorMessage(null);
+    setIsUploading(false);
+    isAutoNameRef.current = true;
     onClose();
   };
 
@@ -253,7 +379,10 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
               type="text"
               placeholder="e.g. CAM-01 North Gate Perimeter"
               value={cameraName}
-              onChange={(e) => setCameraName(e.target.value)}
+              onChange={(e) => {
+                isAutoNameRef.current = e.target.value.trim().length === 0;
+                setCameraName(e.target.value);
+              }}
               className="mt-1.5 w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3.5 py-2.5 text-sm text-neutral-100 placeholder-neutral-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
             />
           </div>
@@ -379,17 +508,19 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
               <button
                 id="cancel-add-camera-btn"
                 type="button"
+                disabled={isUploading}
                 onClick={resetAndClose}
-                className="rounded-lg border border-neutral-700 px-4 py-2 text-sm font-medium text-neutral-300 hover:bg-neutral-800 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                className="rounded-lg border border-neutral-700 px-4 py-2 text-sm font-medium text-neutral-300 hover:bg-neutral-800 focus:outline-none focus:ring-2 focus:ring-amber-500 disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 id="submit-add-camera-btn"
                 type="submit"
-                className="rounded-lg bg-amber-500 px-4 py-2 text-sm font-medium text-neutral-950 hover:bg-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                disabled={isUploading}
+                className="rounded-lg bg-amber-500 px-4 py-2 text-sm font-medium text-neutral-950 hover:bg-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-500 disabled:opacity-60"
               >
-                Add Camera to Ingestion
+                {isUploading ? 'Uploading Footage...' : 'Add Camera to Ingestion'}
               </button>
             </div>
           )}

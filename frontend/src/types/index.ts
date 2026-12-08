@@ -64,9 +64,11 @@ export type RecognitionState =
 
 export interface ANPRResult {
   plateText: string;
+  rawOcrText?: string;
   confidence: number;
   isReadable: boolean;
   isValidFormat?: boolean;
+  isIncompleteCandidate?: boolean;
   recognitionState?: RecognitionState;
   isSyntacticMatch?: boolean;
   standardNormalizedPlate?: string;
@@ -180,6 +182,7 @@ export interface AlertIncident {
   timestamp: number;
   videoTime: number;
   title: string;
+  description?: string;
   severity: AlertSeverity;
   riskScore: number; // 0 to 100
   riskFactors: RiskFactor[];
@@ -215,11 +218,18 @@ export interface EventLatencyLogEntry {
   humanTime: string;
 }
 
+export type CameraHealthClassification =
+  | 'READY'
+  | 'UNAVAILABLE'
+  | 'RELINK_REQUIRED'
+  | 'ARCHIVED_TEST_FIXTURE';
+
 export interface CameraFeedItem {
   id: string;
   name: string;
   sourceType: 'file' | 'stream';
-  sourceUrl: string; // Object URL or RTSP/HTTP URL
+  sourceUrl: string; // Durable server media URL or RTSP/HTTP URL
+  clipHash?: string;
   fileName?: string;
   fileSize?: number;
   status: 'active' | 'paused' | 'error' | 'connecting';
@@ -231,6 +241,12 @@ export interface CameraFeedItem {
   wsUrl?: string;
   aiSourceId?: string;
   weaponDetectionEnabled?: boolean;
+  healthClassification?: CameraHealthClassification;
+  healthReason?: string;
+  isTestFixture?: boolean;
+  archived?: boolean;
+  sourceOrigin?: string;
+  hydratedFromPersistence?: boolean;
 }
 
 export type PlateStatus = 'Valid format' | 'Low confidence - needs review' | 'Unreadable' | 'Plate not legible at this distance';
@@ -261,12 +277,15 @@ export interface VehicleDossier {
 export interface PlateRegistryRecord {
   id: string;
   plateNumber: string;
+  rawOcrText?: string;
+  alternativeReads?: string[];
   status: PlateStatus;
   recognitionState?: RecognitionState;
   isSyntacticMatch?: boolean;
   standardNormalizedPlate?: string;
   formatValidationStatus?: string;
   isValidFormat: boolean;
+  isIncompleteCandidate?: boolean;
   formatType?: 'standard' | 'bharat' | 'invalid' | 'distance_gated';
   confidence: number;
   cameraId: string;
@@ -445,10 +464,20 @@ export interface AIChatMessage {
   sender: 'user' | 'ai' | 'system';
   text: string;
   timestamp: number;
-  source?: 'gemini' | 'fallback';
+  source?: 'gemini' | 'openai_compatible' | 'anthropic' | 'fallback' | 'validation';
+  provider?: string;
   reason?: string;
   model?: string;
+  latencyMs?: number;
+  frameTimestampSec?: number | null;
+  requestedTimestampSec?: number | null;
+  sampledTimestampsSec?: number[];
+  visionUsed?: boolean;
+  failureCategory?: string;
+  errorMessage?: string;
+  retryQuery?: string;
   isStreaming?: boolean;
+  isWelcome?: boolean;
   referencedEntities?: {
     cameraIds?: string[];
     incidentIds?: string[];

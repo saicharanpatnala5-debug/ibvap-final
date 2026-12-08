@@ -1,185 +1,197 @@
 import { describe, it, expect } from 'vitest';
-import { generateGroundedFallbackResponse } from '../server';
+import {
+  generateGroundedFallbackResponse,
+  getAuthoritativeAnalysis,
+  MISSING_ANALYSIS_MESSAGE,
+} from '../server';
 
-describe('Grounded Local Heuristic Fallback Engine', () => {
-  const sampleContext = {
-    cameras: [{ id: 'cam-1', name: 'Perimeter West Gate' }],
+describe('Grounded Authoritative Analysis Fallback Engine', () => {
+  const sampleRunContext = {
+    cameraId: 'cam-west',
+    analysisId: 'run-alpha-101',
+    clipHash: 'a1b2c3d4e5f60001',
+    cameras: [{ id: 'cam-west', name: 'Perimeter West Gate' }],
     alerts: [
       {
         id: 'alert-1234',
+        cameraId: 'cam-west',
         title: 'Virtual Fence Crossing',
         severity: 'critical',
         riskScore: 85,
         zoneName: 'North Gate Perimeter',
         cameraName: 'Perimeter West Gate',
+        status: 'OPEN',
+        description: 'Vehicle entered restricted North Gate shoulder',
       },
     ],
     entities: [
-      {
-        id: 101,
-        class: 'person',
-        confidence: 0.92,
-        direction: 'Eastbound',
-        velocity: 18,
-        appearance: { clothingDescription: 'Navy blue jacket, dark trousers' },
+      { id: 101, class: 'person', confidence: 0.92 },
+      { id: 102, class: 'car', confidence: 0.88 },
+    ],
+    zones: [{ name: 'North Gate Perimeter', enabled: true }],
+    videoTime: 4.5,
+    analysisRun: {
+      analysisId: 'run-alpha-101',
+      cameraId: 'cam-west',
+      cameraName: 'Perimeter West Gate',
+      clipHash: 'a1b2c3d4e5f60001',
+      status: 'COMPLETED',
+      totalVehicles: 7,
+      totalPedestrians: 3,
+      movingCount: 5,
+      stationaryCount: 2,
+      classBreakdown: {
+        car: 4,
+        two_wheeler: 2,
+        truck_bus: 1,
+        auto_rickshaw: 0,
+        pedestrian: 3,
+        totalTracks: 10,
       },
+      plateObservations: [
+        {
+          plate: 'MH12AB1234',
+          confidence: 98.4,
+          isValidFormat: true,
+          validationStatus: 'Valid format',
+          objectClass: 'car',
+          vehicleColor: 'white',
+          trackId: 102,
+        },
+        {
+          plate: 'KA05XY99',
+          confidence: 62.0,
+          isValidFormat: false,
+          validationStatus: 'Low confidence - needs review',
+          objectClass: 'two_wheeler',
+          trackId: 105,
+        },
+        {
+          plate: 'UNREADBA',
+          confidence: 80.0,
+          isValidFormat: false,
+        },
+      ],
+      timingMetrics: {
+        durationSec: 12.0,
+        totalFrames: 60,
+      },
+    },
+    frames: [
       {
-        id: 102,
-        class: 'car',
-        confidence: 0.88,
-        direction: 'Southbound',
-        velocity: 32,
-        appearance: { vehicleTypeDescription: 'White Sedan' },
+        timestamp: 4.5,
+        objects: [
+          { id: 101, class: 'person' },
+          { id: 102, class: 'car', anpr: { isReadable: true, plateText: 'MH12AB1234' } },
+        ],
       },
     ],
   };
 
-  it('includes honest disclaimer stating it summarizes detections without raw image processing', () => {
-    const res = generateGroundedFallbackResponse('explain scene', sampleContext);
-    expect(res).toContain('Tracker data, not visually verified');
-  });
+  it('ignores spoofed client completedAnalysis and returns missing-analysis message when analysisRun is absent or INCOMPLETE', () => {
+    expect(
+      getAuthoritativeAnalysis({
+        completedAnalysis: { totalVehicles: 999, totalTracks: 999 },
+      })
+    ).toBeNull();
 
-  it('triggers scene analysis on "explain" and "scene" and "what is happening"', () => {
-    const res1 = generateGroundedFallbackResponse('explain the area', sampleContext);
-    expect(res1).toContain('Scene Analysis');
-    expect(res1).toContain('Perimeter West Gate');
-
-    const res2 = generateGroundedFallbackResponse('what is happening right now', sampleContext);
-    expect(res2).toContain('Scene Analysis');
-    expect(res2).toContain('Telemetry Counts');
-  });
-
-  it('uses word-boundary matching so "who" does not match "whole"', () => {
-    // "whole perimeter" should not match the people/pedestrian branch
-    const res = generateGroundedFallbackResponse('Show the whole perimeter', sampleContext);
-    expect(res).not.toContain('Identified Persons');
-
-    // "who was involved" should match people branch
-    const resWho = generateGroundedFallbackResponse('who was involved?', sampleContext);
-    expect(resWho).toContain('Identified Persons');
-    expect(resWho).toContain('Navy blue jacket');
-  });
-
-  it('uses word-boundary matching so "car" does not match "careful"', () => {
-    // "be careful" should not match vehicle branch
-    const res = generateGroundedFallbackResponse('be careful with alerts', {
-      cameras: sampleContext.cameras,
-      alerts: [],
-      entities: [],
+    const noRun = generateGroundedFallbackResponse('explain scene', {
+      cameras: [{ id: 'cam-1', name: 'Upload 1' }],
+      entities: [{ id: 1, class: 'car' }],
     });
-    expect(res).not.toContain('Vehicle & ANPR Intelligence');
+    expect(noRun).toContain('OFFLINE MODE');
+    expect(noRun).toContain(MISSING_ANALYSIS_MESSAGE);
+    expect(noRun).not.toContain('TN55CZ5446');
+    expect(noRun).not.toContain('32');
 
-    // "show cars" should match vehicle branch
-    const resCar = generateGroundedFallbackResponse('show the cars detected', sampleContext);
-    expect(resCar).toContain('Vehicle & ANPR Intelligence');
-    expect(resCar).toContain('Vehicles in Frame');
+    const incomplete = generateGroundedFallbackResponse('how many vehicles?', {
+      analysisRun: { analysisId: 'r-inc', status: 'INCOMPLETE', totalVehicles: 99 },
+    });
+    expect(incomplete).toContain(MISSING_ANALYSIS_MESSAGE);
+    expect(incomplete).not.toContain('99');
   });
 
-  it('handles missing or undefined telemetry fields safely without throwing', () => {
+  it('handles null, undefined, and empty telemetry safely without throwing', () => {
     expect(() => generateGroundedFallbackResponse('explain', null)).not.toThrow();
     expect(() => generateGroundedFallbackResponse('who', {})).not.toThrow();
-    expect(() => generateGroundedFallbackResponse('vehicles', { alerts: [null, undefined], entities: [{}] })).not.toThrow();
+    expect(() =>
+      generateGroundedFallbackResponse('vehicles', { alerts: [null, undefined], entities: [{}] })
+    ).not.toThrow();
   });
 
-  // 10 Question Patterns Verification Tests
-  it('Pattern 1: answers entity counts by class accurately', () => {
-    const res = generateGroundedFallbackResponse('how many vehicles and pedestrians were detected?', sampleContext);
-    expect(res).toContain('Tracked Entity Counts');
-    expect(res).toContain('Pedestrians');
-    expect(res).toContain('Vehicles');
-    expect(res).toContain('Visible in Current Frame');
-    expect(res).toContain('Cumulative Unique Tracked');
+  it('produces grounded 3-4 sentence overview strictly from completed analysis_run data', () => {
+    const res = generateGroundedFallbackResponse('explain what is going on', sampleRunContext);
+    expect(res).toContain('Perimeter West Gate');
+    expect(res).toContain('7 unique vehicles');
+    expect(res).toContain('4 cars, 2 two-wheelers, 1 truck/bus');
+    expect(res).toContain('3 unique pedestrians');
+    expect(res).toContain('5 moving and 2 stationary');
+    expect(res).toContain('MH12AB1234');
+    expect(res).toContain('KA05XY99');
+    expect(res).toContain('1 alert(s)');
+    expect(res).not.toContain('UNREADBA');
+    expect(res).not.toContain('TN55CZ5446');
+    expect(res).not.toContain('nighttime roadway');
   });
 
-  it('Pattern 2: answers why an alert fired with root-cause analysis', () => {
-    const res = generateGroundedFallbackResponse('why did the alert fire?', sampleContext);
-    expect(res).toContain('Incident Root-Cause Analysis');
-    expect(res).toContain('Reason for Trigger');
-    expect(res).toContain('Threat Index');
+  it('reports exact vehicle, class, pedestrian, moving/stationary, and visible-now counts deterministically', () => {
+    const q = 'how many vehicles and pedestrians were detected?';
+    const res1 = generateGroundedFallbackResponse(q, sampleRunContext);
+    const res2 = generateGroundedFallbackResponse(q, sampleRunContext);
+    expect(res1).toBe(res2);
+    expect(res1).toContain('7 unique vehicles');
+    expect(res1).toContain('3 unique pedestrians');
+    expect(res1).toContain('10 total tracks');
+    expect(res1).toContain('5 were moving and 2 were stationary');
+    expect(res1).toContain('At playback time 4.5s, 1 vehicle and 1 pedestrian are currently visible');
   });
 
-  it('Pattern 3: answers plates read and needing review', () => {
-    const contextWithPlates = {
-      ...sampleContext,
-      plates: [
-        { plateNumber: 'KA01KW4498', status: 'Valid', isValidFormat: true, confidence: 72 },
-        { plateNumber: 'KA114444', status: 'Needs review', isValidFormat: false, confidence: 58 },
-      ],
-    };
-    const res = generateGroundedFallbackResponse('show license plates read and needing review', contextWithPlates);
-    expect(res).toContain('License Plate (ANPR) Summary');
-    expect(res).toContain('KA01KW4498');
-    expect(res).toContain('Needs Review');
+  it('reports alerts and triggers accurately from database alerts', () => {
+    const res = generateGroundedFallbackResponse('why did the alert fire?', sampleRunContext);
+    expect(res).toContain('Security Incidents Status (1 logged');
+    expect(res).toContain('Virtual Fence Crossing');
+    expect(res).toContain('North Gate Perimeter');
+    expect(res).toContain('Risk Score: 85');
   });
 
-  it('Pattern 4: answers timeline event at specific video timestamp (e.g. 5.2s)', () => {
-    const res = generateGroundedFallbackResponse('what happened at 5.2s in the footage?', sampleContext);
-    expect(res).toContain('Video Time Event');
-    expect(res).toContain('Pedestrian #10');
-    expect(res).toContain('Loitering Alert #1');
+  it('filters UNREAD* strings and reports confirmed vs review plates from run observations', () => {
+    const res = generateGroundedFallbackResponse('show plates read and needing review', sampleRunContext);
+    expect(res).toContain('Confirmed Valid Plates (1)');
+    expect(res).toContain('MH12AB1234');
+    expect(res).toContain('Needs Review (1)');
+    expect(res).toContain('KA05XY99');
+    expect(res).toContain('Without Readable Plate (5)');
+    expect(res).not.toContain('UNREADBA');
   });
 
-  it('Pattern 5: answers timeline event at 10.0s for auto-rickshaw classification', () => {
-    const res = generateGroundedFallbackResponse('what occurred at 10s?', sampleContext);
-    expect(res).toContain('auto-rickshaw');
-    expect(res).toContain('Track #88');
-    expect(res).toContain('98.71% confidence');
+  it('looks up frame-level events dynamically by queried timestamp without fixed 10.0s defaults', () => {
+    const resMatch = generateGroundedFallbackResponse('what happened at 4.5s?', sampleRunContext);
+    expect(resMatch).toContain('t = 4.5s');
+    expect(resMatch).toContain('Track #101 (person)');
+    expect(resMatch).toContain('Track #102 (car) [Plate: MH12AB1234]');
+    expect(resMatch).not.toContain('Track #36');
+
+    const resFar = generateGroundedFallbackResponse('what happened at 10.0s?', sampleRunContext);
+    expect(resFar).toContain('No stored frame-level timeline sample matches t = 10.0s');
+    expect(resFar).not.toContain('TN55CZ5446');
   });
 
-  it('Pattern 6: answers timeline event at 14.3s for fast-moving vehicle', () => {
-    const res = generateGroundedFallbackResponse('what happened at 14.3s?', sampleContext);
-    expect(res).toContain('High-velocity vehicle');
-    expect(res).toContain('ID #9');
-  });
+  it('reports virtual zones, tactical recommendations, and weapon candidates dynamically', () => {
+    const resZones = generateGroundedFallbackResponse('which zone had activity?', sampleRunContext);
+    expect(resZones).toContain('North Gate Perimeter');
 
-  it('Pattern 7: answers which zone had security activity', () => {
-    const contextWithZone = {
-      ...sampleContext,
-      zones: [{ name: 'Restricted Perimeter Shoulder', enabled: true }],
-    };
-    const res = generateGroundedFallbackResponse('which zone had security activity?', contextWithZone);
-    expect(res).toContain('Monitored Virtual Zones');
-    expect(res).toContain('Restricted Perimeter Shoulder');
-  });
+    const resRec = generateGroundedFallbackResponse('recommend actions', sampleRunContext);
+    expect(resRec).toContain('KA05XY99');
+    expect(resRec).toContain('Review 1 open/logged alert');
 
-  it('Pattern 8: answers alerts and incident status', () => {
-    const res = generateGroundedFallbackResponse('show all active alerts and their status', sampleContext);
-    expect(res).toContain('Security Incidents Status');
-    expect(res).toContain('Total Logged');
-  });
+    const resCleanWeapon = generateGroundedFallbackResponse('any weapons detected?', sampleRunContext);
+    expect(resCleanWeapon).toContain('0 possible weapon candidates');
 
-  it('Pattern 9: answers tactical recommendations for operator', () => {
-    const res = generateGroundedFallbackResponse('what action do you recommend for this situation?', sampleContext);
-    expect(res).toContain('Tactical Recommendations');
-    expect(res).toContain('Dispatch patrol unit');
-  });
-
-  it('Pattern 10: answers vehicle-specific query', () => {
-    const res = generateGroundedFallbackResponse('which vehicles were observed?', sampleContext);
-    expect(res).toContain('Vehicle & ANPR Intelligence');
-    expect(res).toContain('Vehicles in Frame');
-  });
-
-  it('Pattern 11: answers weapon detection query with object-centric assessment', () => {
-    const resClean = generateGroundedFallbackResponse('were any weapons or firearms detected?', sampleContext);
-    expect(resClean).toContain('Tactical Weapon Assessment');
-    expect(resClean).toContain('0 Possible Weapon Candidates Detected');
-
-    const resWithWeapon = generateGroundedFallbackResponse('were any weapons detected?', {
-      ...sampleContext,
-      weapons: [
-        {
-          id: 'wpn-1',
-          subclass: 'firearm',
-          confidence: 0.82,
-          label: 'weapon candidate near person #101',
-          verificationStatus: 'Needs operator verification',
-        },
-      ],
+    const resFlagWeapon = generateGroundedFallbackResponse('any weapons detected?', {
+      ...sampleRunContext,
+      weapons: [{ subclass: 'firearm', confidence: 0.85, verificationStatus: 'Needs operator verification' }],
     });
-    expect(resWithWeapon).toContain('1 Possible Weapon Candidate(s) Flagged');
-    expect(resWithWeapon).toContain('firearm');
-    expect(resWithWeapon).toContain('Needs operator verification');
-    expect(resWithWeapon).toContain('persons are never labeled as armed or hostile');
+    expect(resFlagWeapon).toContain('1 Possible Weapon Candidate(s) Flagged');
+    expect(resFlagWeapon).toContain('persons are never labeled as armed or hostile');
   });
 });
